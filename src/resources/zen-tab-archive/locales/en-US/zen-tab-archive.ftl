@@ -2,12 +2,14 @@
 
 zen-tab-archive-library-title = Archived Tabs
 zen-tab-archive-library-search =
-    .placeholder = Search archived tabs
+    .placeholder = Search archive
 zen-tab-archive-library-filter-title = Filter
 zen-tab-archive-library-filter-space = Space
+zen-tab-archive-library-filter-when = When was it archived?
 zen-tab-archive-library-filter-reason = Source
 zen-tab-archive-library-filter-auto = Auto-archived
 zen-tab-archive-library-filter-manual = Archived manually
+zen-tab-archive-library-filter-clear = Clear
 zen-tab-archive-library-empty = No archived tabs yet
 zen-tab-archive-library-no-results = No matching archived tabs
 zen-tab-archive-library-sweep-now =
@@ -20,7 +22,20 @@ zen-tab-archive-library-clear-all =
     .label = Clear all archived tabs
 zen-tab-archive-library-clear-matching =
     .label = Clear matching tabs
+zen-tab-archive-clear-all-prompt-title = Clear all archived tabs?
+zen-tab-archive-clear-all-prompt-message = { $tabCount ->
+    [one] 1 archived tab will be removed from your archive.
+   *[other] All { $tabCount } archived tabs will be removed from your archive.
+}
+zen-tab-archive-clear-matching-prompt-title = Clear matching archived tabs?
+zen-tab-archive-clear-matching-prompt-message = { $tabCount ->
+    [one] 1 matching archived tab will be removed from your archive.
+   *[other] { $tabCount } matching archived tabs will be removed from your archive.
+}
+zen-tab-archive-clear-prompt-accept = Clear Archive
 zen-tab-archive-library-split-badge = Split ({ $count })
+zen-tab-archive-library-group-restore = Restore ({ $tabCount })
+zen-tab-archive-library-group-confirm = Confirm ({ $tabCount })
 
 zen-tab-archive-context-menu =
     .label = { $tabCount ->
@@ -125,6 +140,10 @@ zen-tab-archive-toast-kept = { $tabCount ->
 zen-tab-archive-toast-archived = { $tabCount ->
     [one] Tab archived
    *[other] { $tabCount } tabs archived
+}
+zen-tab-archive-toast-restored = { $tabCount ->
+    [one] Restored 1 tab
+   *[other] Restored { $tabCount } tabs
 }
 zen-tab-archive-toast-auto-archived = { $tabCount ->
     [one] 1 inactive tab auto-archived

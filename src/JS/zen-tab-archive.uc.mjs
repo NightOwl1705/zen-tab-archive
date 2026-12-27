@@ -223,11 +223,12 @@ if (!isUnsupportedWindow) {
     },
     loadLibraryModules: async () => {
       try {
-        const [{ html, repeat }, { ZenLibrarySearchSection }] = await Promise.all([
-          import("chrome://global/content/vendor/lit.all.mjs"),
-          import("moz-src:///zen/library/sections/ZenLibrarySearchSection.mjs"),
-        ]);
-        return { html, repeat, ZenLibrarySearchSection };
+        const [{ html, repeat }, { ZenLibrarySearchSection, PAGE_SIZE, MS_PER_DAY, whenFilterGroup }] =
+          await Promise.all([
+            import("chrome://global/content/vendor/lit.all.mjs"),
+            import("moz-src:///zen/library/sections/ZenLibrarySearchSection.mjs"),
+          ]);
+        return { html, repeat, ZenLibrarySearchSection, PAGE_SIZE, MS_PER_DAY, whenFilterGroup };
       } catch (e) {
         console.warn("Zen Tab Archive: this Zen build has no Library to extend", e);
         return null;

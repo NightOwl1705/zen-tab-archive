@@ -22,7 +22,14 @@ const SECTION_ID = "archived";
  *   onCleanup: (fn: () => void) => void,
  *   isTornDown: () => boolean,
  *   loadZenLibrary: () => Promise<object|null>,
- *   loadLibraryModules: () => Promise<{ html: Function, repeat: Function, ZenLibrarySearchSection: Function }|null>,
+ *   loadLibraryModules: () => Promise<{
+ *     html: Function,
+ *     repeat: Function,
+ *     ZenLibrarySearchSection: Function,
+ *     PAGE_SIZE?: number,
+ *     MS_PER_DAY?: number,
+ *     whenFilterGroup?: Function,
+ *   }|null>,
  *   Services?: object,
  *   Cc?: object,
  *   Ci?: object,
@@ -62,7 +69,11 @@ export function createLibraryController(deps) {
     if (!mods) {
       return null;
     }
-    const { html, repeat, ZenLibrarySearchSection } = mods;
+    const { html, repeat, ZenLibrarySearchSection, PAGE_SIZE, MS_PER_DAY, whenFilterGroup } = mods;
+
+    const pageSize = Number.isFinite(PAGE_SIZE) && PAGE_SIZE > 0 ? PAGE_SIZE : 100;
+    const msPerDay = Number.isFinite(MS_PER_DAY) && MS_PER_DAY > 0 ? MS_PER_DAY : 86_400_000;
+    const BULK_RESTORE_CONFIRM_THRESHOLD = 15;
 
     const live = () => window.__zenTabArchiveLibraryBridge || bridgeInstance;
     const groupKeyOf = ts => {
@@ -70,7 +81,68 @@ export function createLibraryController(deps) {
       return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
     };
 
+    async function confirmClearArchived(count, filtered) {
+      const [title, message, accept] = await document.l10n.formatValues([
+        {
+          id: filtered
+            ? "zen-tab-archive-clear-matching-prompt-title"
+            : "zen-tab-archive-clear-all-prompt-title",
+        },
+        {
+          id: filtered
+            ? "zen-tab-archive-clear-matching-prompt-message"
+            : "zen-tab-archive-clear-all-prompt-message",
+          args: { tabCount: count },
+        },
+        { id: "zen-tab-archive-clear-prompt-accept" },
+      ]);
+      const flags = accept
+        ? Services.prompt.BUTTON_POS_0 * Services.prompt.BUTTON_TITLE_IS_STRING +
+          Services.prompt.BUTTON_POS_1 * Services.prompt.BUTTON_TITLE_CANCEL
+        : Services.prompt.STD_OK_CANCEL_BUTTONS;
+      const pressed = Services.prompt.confirmEx(
+        window,
+        title ?? "",
+        message ?? "",
+        flags,
+        accept ?? null,
+        null,
+        null,
+        null,
+        {}
+      );
+      return pressed === 0;
+    }
+
+    async function bulkRestoreArchived(targetEntries) {
+      const { store: activeStore, engine: activeEngine } = live();
+      const ids = targetEntries.map(entry => entry.id);
+      if (!ids.length) {
+        return;
+      }
+      try {
+        const restored = await activeStore.restore(ids, {
+          window,
+          select: false,
+          keepLibraryOpen: true,
+        });
+        if (restored?.length) {
+          activeEngine.toast("zen-tab-archive-toast-restored", {
+            l10nArgs: { tabCount: restored.length },
+            timeout: 4000,
+          });
+        }
+      } catch (e) {
+        console.error("Zen Tab Archive: bulk restore failed", e);
+        activeEngine.toast("zen-tab-archive-toast-restore-failed", { timeout: 4000 });
+      }
+    }
+
     class ZenTabArchiveLibrarySection extends ZenLibrarySearchSection {
+      static properties = {
+        _confirmGroupKey: { type: String, state: true },
+      };
+
       static id = SECTION_ID;
       static label = "zen-tab-archive-library-title";
 
@@ -108,25 +180,16 @@ export function createLibraryController(deps) {
               ? "zen-tab-archive-library-restore-matching"
               : "zen-tab-archive-library-restore-all",
             separatorBefore: true,
-            command: async () => {
-              const ids = targetEntries.map(entry => entry.id);
-              await activeStore
-                .restore(ids, {
-                  window,
-                  select: false,
-                  keepLibraryOpen: true,
-                })
-                .catch(e => {
-                  console.error("Zen Tab Archive: bulk restore failed", e);
-                  activeEngine.toast("zen-tab-archive-toast-restore-failed", { timeout: 4000 });
-                });
-            },
+            command: () => bulkRestoreArchived(targetEntries),
           });
           items.push({
             l10nId: filtered
               ? "zen-tab-archive-library-clear-matching"
               : "zen-tab-archive-library-clear-all",
             command: async () => {
+              if (!(await confirmClearArchived(targetEntries.length, filtered))) {
+                return;
+              }
               const ids = targetEntries.map(entry => entry.id);
               const removed = await (
                 filtered ? activeStore.remove(ids) : activeStore.clear()
@@ -154,6 +217,7 @@ export function createLibraryController(deps) {
 
       #observer = {
         observe: () => {
+          this.#resetBulkConfirm();
           if (
             this.library?.activeTab === SECTION_ID &&
             window.customElements.get("zen-library")?.isLibraryOpen
@@ -162,22 +226,113 @@ export function createLibraryController(deps) {
           }
         },
       };
-      #pageSize = 100;
-      #visibleLimit = 100;
+      #pageSize = pageSize;
+      #visibleLimit = pageSize;
+      #totalVisibleCount = 0;
       #lastFilterSignature = "";
+      #confirmTimer = null;
+      #stickyRaf = 0;
+      #bgObserver = null;
       #menu = null;
       #menuEntry = null;
       #menuRow = null;
       #pendingMenuReopen = null;
 
+      constructor() {
+        super();
+        this._confirmGroupKey = "";
+      }
+
+      #syncThemeBackground() {
+        const bgEl = document.getElementById("zen-browser-background");
+        if (!bgEl) {
+          return;
+        }
+        const computed = window.getComputedStyle(bgEl);
+        const bg =
+          bgEl.style.getPropertyValue("--zen-main-browser-background").trim() ||
+          computed.getPropertyValue("--zen-main-browser-background").trim();
+        if (bg) {
+          this.style.setProperty("--zen-tab-archive-library-bg", bg);
+        } else {
+          this.style.removeProperty("--zen-tab-archive-library-bg");
+        }
+        const opacity =
+          bgEl.style.getPropertyValue("--zen-background-opacity").trim() ||
+          computed.getPropertyValue("--zen-background-opacity").trim();
+        if (opacity) {
+          this.style.setProperty("--zen-tab-archive-library-bg-opacity", opacity);
+        } else {
+          this.style.removeProperty("--zen-tab-archive-library-bg-opacity");
+        }
+      }
+
+      #syncStickyHeaders() {
+        const results = this.querySelector(".zen-library-search-results");
+        if (!results) {
+          return;
+        }
+        const rect = results.getBoundingClientRect();
+        const bgRect = document.getElementById("zen-browser-background")?.getBoundingClientRect();
+        const offsetX = (bgRect?.left ?? 0) - rect.left;
+        const offsetY = (bgRect?.top ?? 0) - (rect.top + results.clientTop);
+        this.style.setProperty("--zen-tab-archive-sticky-x", `${Math.round(offsetX)}px`);
+        this.style.setProperty("--zen-tab-archive-sticky-y", `${Math.round(offsetY)}px`);
+        const scrolled = results.scrollTop > 0;
+        const threshold = rect.top + results.clientTop + 2;
+        for (const header of results.querySelectorAll(".zen-tab-archive-group-header")) {
+          const stuck = scrolled && header.getBoundingClientRect().top <= threshold;
+          header.toggleAttribute("stuck", stuck);
+        }
+      }
+
+      #scheduleStickySync() {
+        if (this.#stickyRaf) {
+          return;
+        }
+        this.#stickyRaf = window.requestAnimationFrame(() => {
+          this.#stickyRaf = 0;
+          this.#syncStickyHeaders();
+        });
+      }
+
+      #resetPagination() {
+        this.#visibleLimit = this.#pageSize;
+        this.querySelector(".zen-library-search-results")?.scrollTo?.({ top: 0 });
+        this.#scheduleStickySync();
+      }
+
+      #resetBulkConfirm() {
+        if (this.#confirmTimer) {
+          window.clearTimeout(this.#confirmTimer);
+          this.#confirmTimer = null;
+        }
+        if (this._confirmGroupKey) {
+          this._confirmGroupKey = "";
+        }
+      }
+
       connectedCallback() {
         super.connectedCallback();
         Services.obs.addObserver(this.#observer, live().store.changedTopic);
+        this.#syncThemeBackground();
+        const bgEl = document.getElementById("zen-browser-background");
+        if (bgEl && typeof window.MutationObserver === "function") {
+          this.#bgObserver = new window.MutationObserver(() => this.#syncThemeBackground());
+          this.#bgObserver.observe(bgEl, { attributes: true, attributeFilter: ["style"] });
+        }
       }
 
       disconnectedCallback() {
         super.disconnectedCallback();
         Services.obs.removeObserver(this.#observer, live().store.changedTopic);
+        if (this.#stickyRaf) {
+          window.cancelAnimationFrame(this.#stickyRaf);
+          this.#stickyRaf = 0;
+        }
+        this.#bgObserver?.disconnect();
+        this.#bgObserver = null;
+        this.#resetBulkConfirm();
         this.#pendingMenuReopen = null;
         this.#menu?.hidePopup?.();
         this.#menu?.remove();
@@ -189,12 +344,23 @@ export function createLibraryController(deps) {
       #markActiveAndRefresh() {
         Services.prefs.setBoolPref(PREF + "library-active", true);
         this.#visibleLimit = this.#pageSize;
+        this.#syncThemeBackground();
         this.requestUpdate();
       }
 
       firstUpdated(changedProperties) {
         super.firstUpdated?.(changedProperties);
         this.applyPendingSpaceFilter();
+        this.querySelector(".zen-library-search-results")?.addEventListener(
+          "scroll",
+          () => this.#scheduleStickySync(),
+          { passive: true }
+        );
+      }
+
+      updated(changedProperties) {
+        super.updated?.(changedProperties);
+        this.#scheduleStickySync();
       }
 
       onShown() {
@@ -211,16 +377,31 @@ export function createLibraryController(deps) {
 
       onLibraryClosing() {
         super.onLibraryClosing?.();
+        this.#resetBulkConfirm();
+        this.#visibleLimit = this.#pageSize;
       }
 
       onHidden() {
         super.onHidden?.();
         Services.prefs.clearUserPref(PREF + "library-active");
+        this.#resetBulkConfirm();
+        this.#visibleLimit = this.#pageSize;
+      }
+
+      onSearchChanged() {
+        super.onSearchChanged?.();
+        this.#resetBulkConfirm();
+        this.#resetPagination();
+      }
+
+      onFiltersChanged() {
+        super.onFiltersChanged?.();
+        this.#resetBulkConfirm();
+        this.#resetPagination();
       }
 
       onListScrolledToEnd() {
-        const total = this.getVisibleEntries().length;
-        if (this.#visibleLimit < total) {
+        if (this.#visibleLimit < this.#totalVisibleCount) {
           this.#visibleLimit += this.#pageSize;
           this.requestUpdate();
         }
@@ -232,6 +413,35 @@ export function createLibraryController(deps) {
 
       get filterTitleL10nId() {
         return "zen-tab-archive-library-filter-title";
+      }
+
+      renderTopButton() {
+        if (!this.filterGroups.length) {
+          return null;
+        }
+        this.#pruneStaleSpaceFilters();
+        const activeCount = this.activeFilters.size;
+        return html`
+          <button
+            class="zen-library-filter-button"
+            ?data-has-filters=${activeCount > 0}
+            @click=${() => {
+              this.filtersOpen = true;
+            }}
+          >
+            <img
+              src="chrome://browser/skin/zen-icons/circle-bars-filter.svg"
+              draggable="false"
+              alt=""
+            />
+            <span data-l10n-id="library-filter-button"></span>
+            ${
+              activeCount > 0
+                ? html`<span class="zen-tab-archive-filter-badge">${activeCount}</span>`
+                : ""
+            }
+          </button>
+        `;
       }
 
       get filterGroups() {
@@ -246,6 +456,9 @@ export function createLibraryController(deps) {
               label: `${space.icon && !space.icon.includes("/") ? `${space.icon} ` : ""}${space.name}`,
             })),
           });
+        }
+        if (typeof whenFilterGroup === "function") {
+          groups.push(whenFilterGroup("zen-tab-archive-library-filter-when"));
         }
         groups.push({
           id: "reason",
@@ -297,7 +510,52 @@ export function createLibraryController(deps) {
         if (list.length > 1 && list.some(space => space.uuid === workspaceId)) {
           this.activeFilters.add(`space:${workspaceId}`);
         }
+        this.#resetBulkConfirm();
+        this.#resetPagination();
         this.requestUpdate();
+      }
+
+      #removeFilter(key) {
+        if (!this.activeFilters.delete(key)) {
+          return;
+        }
+        this.#resetBulkConfirm();
+        this.#resetPagination();
+        this.requestUpdate();
+      }
+
+      #clearAllFilters() {
+        if (!this.activeFilters.size) {
+          return;
+        }
+        this.activeFilters.clear();
+        this.#resetBulkConfirm();
+        this.#resetPagination();
+        this.requestUpdate();
+      }
+
+      #activeFilterChips(list) {
+        if (!this.activeFilters.size) {
+          return [];
+        }
+        const byId = new Map(list.map(space => [space.uuid, space]));
+        const chips = [];
+        for (const key of this.activeFilters) {
+          if (key.startsWith("space:")) {
+            const space = byId.get(key.slice(6));
+            if (space) {
+              const icon = space.icon && !space.icon.includes("/") ? `${space.icon} ` : "";
+              chips.push({ key, label: `${icon}${space.name}` });
+            }
+          } else if (key === "when:today" || key === "when:week" || key === "when:month") {
+            chips.push({ key, l10nId: `library-filter-${key.slice(5)}` });
+          } else if (key === "reason:auto") {
+            chips.push({ key, l10nId: "zen-tab-archive-library-filter-auto" });
+          } else if (key === "reason:manual") {
+            chips.push({ key, l10nId: "zen-tab-archive-library-filter-manual" });
+          }
+        }
+        return chips;
       }
 
       hasActiveFilters() {
@@ -311,13 +569,21 @@ export function createLibraryController(deps) {
 
       #entries(list) {
         this.#pruneStaleSpaceFilters(list);
+        const { store: activeStore, engine: activeEngine } = live();
         const query = (this.searchQuery ?? "").trim().toLowerCase();
         const spaceFilter = list
           .filter(space => this.isFilterActive("space", space.uuid))
           .map(space => space.uuid);
         const reasonFilter = ["auto", "manual"].filter(r => this.isFilterActive("reason", r));
+        const whenDays = this.activeWhenDays;
+        const minArchivedAt =
+          whenDays === 1
+            ? activeEngine.startOfDay(Date.now()).getTime()
+            : whenDays
+              ? Date.now() - whenDays * msPerDay
+              : 0;
 
-        return live().store.entries.filter(entry => {
+        return activeStore.entries.filter(entry => {
           if (query && !`${entry.title ?? ""} ${entry.url}`.toLowerCase().includes(query)) {
             return false;
           }
@@ -325,6 +591,9 @@ export function createLibraryController(deps) {
             return false;
           }
           if (reasonFilter.length && !reasonFilter.includes(entry.reason || "auto")) {
+            return false;
+          }
+          if (minArchivedAt && (entry.archivedAt || 0) < minArchivedAt) {
             return false;
           }
           return true;
@@ -727,6 +996,45 @@ export function createLibraryController(deps) {
         `;
       }
 
+      #renderActiveFilters(list) {
+        const chips = this.#activeFilterChips(list);
+        if (!chips.length) {
+          return "";
+        }
+        return html`
+          <div class="zen-tab-archive-active-filters">
+            ${chips.map(
+              chip => html`
+                <button
+                  type="button"
+                  class="zen-tab-archive-active-chip"
+                  @click=${() => this.#removeFilter(chip.key)}
+                >
+                  ${
+                    chip.l10nId
+                      ? html`<span data-l10n-id=${chip.l10nId}></span>`
+                      : html`<span>${chip.label}</span>`
+                  }
+                  <span class="zen-tab-archive-active-chip-close" aria-hidden="true">×</span>
+                </button>
+              `
+            )}
+            ${
+              chips.length > 1
+                ? html`
+                    <button
+                      type="button"
+                      class="zen-tab-archive-active-clear"
+                      data-l10n-id="zen-tab-archive-library-filter-clear"
+                      @click=${() => this.#clearAllFilters()}
+                    ></button>
+                  `
+                : ""
+            }
+          </div>
+        `;
+      }
+
       renderItems() {
         const { store: activeStore, engine: activeEngine } = live();
         const list = activeEngine.spaces();
@@ -737,16 +1045,28 @@ export function createLibraryController(deps) {
           this.#visibleLimit = this.#pageSize;
         }
         const allEntries = this.#entries(list);
+        this.#totalVisibleCount = allEntries.length;
+        const activeFiltersBar = this.#renderActiveFilters(list);
         if (!allEntries.length) {
-          return this.#renderEmpty();
+          return html`${activeFiltersBar}${this.#renderEmpty()}`;
         }
-        const entries = allEntries.slice(0, this.#visibleLimit);
         const splitCounts = new Map();
         for (const entry of activeStore.entries) {
           if (entry.splitGroupId) {
             splitCounts.set(entry.splitGroupId, (splitCounts.get(entry.splitGroupId) || 0) + 1);
           }
         }
+        const fullGroupEntries = new Map();
+        for (const entry of allEntries) {
+          const key = groupKeyOf(entry.archivedAt);
+          let bucket = fullGroupEntries.get(key);
+          if (!bucket) {
+            bucket = [];
+            fullGroupEntries.set(key, bucket);
+          }
+          bucket.push(entry);
+        }
+        const entries = allEntries.slice(0, this.#visibleLimit);
         const groups = new Map();
         for (const entry of entries) {
           const key = groupKeyOf(entry.archivedAt);
@@ -758,25 +1078,75 @@ export function createLibraryController(deps) {
           }
           groups.get(key).entries.push(entry);
         }
-        return repeat(
-          [...groups],
-          ([key]) => key,
-          ([, group]) => html`
-            <div class="zen-library-group">
-              <h3>${group.title}</h3>
-              ${repeat(
-                group.entries,
-                entry => entry.id,
-                entry =>
-                  this.#renderEntry(
-                    entry,
-                    byId.size > 1 && byId.get(entry.workspaceId),
-                    entry.splitGroupId ? splitCounts.get(entry.splitGroupId) || 0 : 0
-                  )
-              )}
-            </div>
-          `
-        );
+        return html`
+          ${activeFiltersBar}
+          ${repeat(
+            [...groups],
+            ([key]) => key,
+            ([key, group]) => {
+              const confirming = this._confirmGroupKey === key;
+              const restoreTargets = fullGroupEntries.get(key) || group.entries;
+              return html`
+                <div class="zen-library-group">
+                  <div class="zen-tab-archive-group-header">
+                    <h3>${group.title}</h3>
+                    ${
+                      restoreTargets.length > 1
+                        ? html`
+                            <button
+                              type="button"
+                              class="zen-tab-archive-group-restore"
+                              ?data-confirm=${confirming}
+                              @click=${() => this.#onGroupRestoreClick(key, restoreTargets)}
+                            >
+                              <img src=${`${activeEngine.zenIcons}u-turn-to-left.svg`} alt="" />
+                              <span
+                                data-l10n-id=${
+                                  confirming
+                                    ? "zen-tab-archive-library-group-confirm"
+                                    : "zen-tab-archive-library-group-restore"
+                                }
+                                data-l10n-args=${JSON.stringify({ tabCount: restoreTargets.length })}
+                              ></span>
+                            </button>
+                          `
+                        : ""
+                    }
+                  </div>
+                  ${repeat(
+                    group.entries,
+                    entry => entry.id,
+                    entry =>
+                      this.#renderEntry(
+                        entry,
+                        byId.size > 1 && byId.get(entry.workspaceId),
+                        entry.splitGroupId ? splitCounts.get(entry.splitGroupId) || 0 : 0
+                      )
+                  )}
+                </div>
+              `;
+            }
+          )}
+        `;
+      }
+
+      async #onGroupRestoreClick(groupKey, entries) {
+        if (!entries.length) {
+          return;
+        }
+        if (entries.length >= BULK_RESTORE_CONFIRM_THRESHOLD && this._confirmGroupKey !== groupKey) {
+          this._confirmGroupKey = groupKey;
+          if (this.#confirmTimer) {
+            window.clearTimeout(this.#confirmTimer);
+          }
+          this.#confirmTimer = window.setTimeout(() => {
+            this.#confirmTimer = null;
+            this._confirmGroupKey = "";
+          }, 4000);
+          return;
+        }
+        this.#resetBulkConfirm();
+        await bulkRestoreArchived(entries);
       }
     }
 
