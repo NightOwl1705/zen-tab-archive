@@ -321,6 +321,19 @@ class TabArchiveStore {
       // `@archived` natively alongside @tabs, @bookmarks, @history, @actions, @spaces.
       // Return a shallow Map copy so UrlbarTokenizer's internal cache is never mutated.
       const cleanups = [unpatchShared];
+      const sanitizePoisonedTokenizerMap = base => {
+        if (!(base instanceof Map) || !base.has(ARCHIVE_RESTRICT_TOKEN)) {
+          return;
+        }
+        // UrlbarTokenizer.loadL10nRestrictKeywords only queries browser.ftl &
+        // zen-general.ftl, so it caches `"~" => [null]` when our LOCAL_SEARCH_MODES
+        // entry is present. Purge any nullish entry so unloading never leaves
+        // `[null]` to crash UrlbarProviderRestrictKeywordsAutofill.
+        const val = base.get(ARCHIVE_RESTRICT_TOKEN);
+        if (!Array.isArray(val) || val.some(kw => typeof kw !== "string" || !kw)) {
+          base.delete(ARCHIVE_RESTRICT_TOKEN);
+        }
+      };
       let origGetKeywords = null;
       if (typeof UrlbarTokenizer?.getL10nRestrictKeywords === "function") {
         origGetKeywords = UrlbarTokenizer.getL10nRestrictKeywords;
@@ -329,6 +342,7 @@ class TabArchiveStore {
           if (!(base instanceof Map)) {
             return base;
           }
+          sanitizePoisonedTokenizerMap(base);
           const copy = new Map(base);
           if (store.shouldSuggestInUrlbar()) {
             copy.set(ARCHIVE_RESTRICT_TOKEN, [...ARCHIVE_SEARCH_MODE_KEYWORDS]);
@@ -342,6 +356,9 @@ class TabArchiveStore {
           if (UrlbarTokenizer.getL10nRestrictKeywords === wrappedGetKeywords) {
             UrlbarTokenizer.getL10nRestrictKeywords = origGetKeywords;
           }
+          Promise.resolve(origGetKeywords.call(UrlbarTokenizer))
+            .then(sanitizePoisonedTokenizerMap)
+            .catch(() => {});
         });
       }
 
@@ -381,11 +398,17 @@ class TabArchiveStore {
           ) {
             const trimmed = queryContext.searchString.trim().toLowerCase();
             const base = await origGetKeywords.call(UrlbarTokenizer);
+            sanitizePoisonedTokenizerMap(base);
             const matchesBase =
               base instanceof Map &&
               [...base.values()]
                 .flat()
-                .some(kw => `@${String(kw).toLowerCase()}`.startsWith(trimmed));
+                .some(
+                  kw =>
+                    typeof kw === "string" &&
+                    kw.length > 0 &&
+                    `@${kw.toLowerCase()}`.startsWith(trimmed)
+                );
             if (!matchesBase) {
               return false;
             }
@@ -1124,8 +1147,24 @@ class TabArchiveStore {
         });
       };
       let archivedCount = 0;
+      const windows = [...this.#windows];
+      const protectedSyncIds = new Set();
+      for (const [win, hooks] of windows) {
+        if (win.closed || typeof hooks?.getProtectedSyncIds !== "function") {
+          continue;
+        }
+        try {
+          for (const syncId of hooks.getProtectedSyncIds({ skipAudible }) ?? []) {
+            if (typeof syncId === "string" && syncId) {
+              protectedSyncIds.add(syncId);
+            }
+          }
+        } catch (e) {
+          console.error("Zen Tab Archive: failed to collect protected sync IDs", e);
+        }
+      }
 
-      for (const [win, hooks] of [...this.#windows]) {
+      for (const [win, hooks] of windows) {
         if (win.closed || !hooks?.scanAndArchive) {
           continue;
         }
@@ -1136,11 +1175,17 @@ class TabArchiveStore {
             skipAudible,
             excludedDomains,
             excludedUrls,
+            protectedSyncIds,
             showToast,
             askBeforeArchive,
           });
           if (entries?.length) {
             archivedCount += entries.length;
+            for (const entry of entries) {
+              if (typeof entry?._syncId === "string" && entry._syncId) {
+                protectedSyncIds.add(entry._syncId);
+              }
+            }
           }
         } catch (e) {
           console.error("Zen Tab Archive: auto-archive sweep failed in window", e);

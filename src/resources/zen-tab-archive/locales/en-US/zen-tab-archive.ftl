@@ -1,6 +1,6 @@
 # Zen Tab Archive (en-US)
 
-zen-tab-archive-library-title = Archived
+zen-tab-archive-library-title = Archived Tabs
 zen-tab-archive-library-search =
     .placeholder = Search archived tabs
 zen-tab-archive-library-filter-title = Filter
@@ -156,16 +156,14 @@ zen-tab-archive-toast-domain-excluded = { $domain } excluded from auto-archive
 zen-tab-archive-toast-domain-unexcluded = { $domain } removed from exclusion list
 
 urlbar-search-mode-archived = Archived
-urlbar-search-mode-archived-button =
-    .label = Archived
 zen-tab-archive-urlbar-placeholder =
     .placeholder = Search archived tabs in this Space
     .aria-label = Search archived tabs in this Space
 zen-tab-archive-urlbar-badge = Archived
 zen-tab-archive-urlbar-badge-age = Archived · { $age }
 zen-tab-archive-one-off =
-    .tooltiptext = Search archived tabs ({ $restrict })
-    .aria-label = Search archived tabs ({ $restrict })
+    .tooltiptext = Search archived tabs
+    .aria-label = Search archived tabs
 zen-tab-archive-urlbar-action-search = Search archived tabs
 
 zen-tab-archive-pending-button =

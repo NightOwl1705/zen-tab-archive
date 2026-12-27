@@ -2216,3 +2216,166 @@ test("patchUrlbarShared cleanup preserves downstream mod wrappers", () => {
     downstreamGetter
   );
 });
+
+test("selectAutoArchiveCandidates protects locked Spaces, WebRTC tabs, and cross-window synced tabs atomically", () => {
+  const now = 20 * MS.h;
+  const thresholdMs = 12 * MS.h;
+  const old = 1 * MS.h;
+
+  const locked = makeTabDesc({ url: "https://locked.example", lastAccessed: old, isSpaceLocked: true });
+  const webrtc = makeTabDesc({ url: "https://meet.example", lastAccessed: old, hasActiveWebRTC: true });
+  const synced = makeTabDesc({ url: "https://sync.example", lastAccessed: old, protectedSyncTab: true });
+  const splitPeerSafe = makeTabDesc({
+    url: "https://split-a.example",
+    lastAccessed: old,
+    splitGroupId: "sg-call",
+  });
+  const splitPeerCall = makeTabDesc({
+    url: "https://split-b.example",
+    lastAccessed: old,
+    splitGroupId: "sg-call",
+    hasActiveWebRTC: true,
+  });
+  const eligible = makeTabDesc({ url: "https://ok.example", lastAccessed: old });
+
+  const picked = selectAutoArchiveCandidates(
+    [locked, webrtc, synced, splitPeerSafe, splitPeerCall, eligible],
+    { now, thresholdMs, skipAudible: false }
+  );
+  assert.deepEqual(
+    picked.map(d => d.url),
+    ["https://ok.example"]
+  );
+});
+
+test("TabArchive sanitizes poisoned UrlbarTokenizer [null] cache and coordinates protectedSyncIds across windows", async () => {
+  const registered = new Map();
+  class MockUrlbarProvider {}
+  class MockUrlbarResult {
+    constructor(opts) {
+      Object.assign(this, opts);
+    }
+  }
+  const baseLocalModes = [{ source: 4, restrict: "%", icon: "tabs.svg" }];
+  const MockUrlbarShared = {
+    PROVIDER_TYPE: { PROFILE: 2 },
+    RESULT_TYPE: { DYNAMIC: 8 },
+    RESULT_SOURCE: Object.freeze({ TABS: 4, OTHER_LOCAL: 7 }),
+    HIGHLIGHT: { TYPED: 1 },
+    MAX_TEXT_LENGTH: 255,
+    _resultSourceNamesBySource: null,
+    get LOCAL_SEARCH_MODES() {
+      return baseLocalModes;
+    },
+  };
+  // Simulate Firefox UrlbarTokenizer caching `"~" => [null]` from missing FTL lookup
+  const poisonedTokenizerMap = new Map([
+    ["%", ["Tabs"]],
+    [ARCHIVE_RESTRICT_TOKEN, [null]],
+  ]);
+  const MockUrlbarTokenizer = {
+    async getL10nRestrictKeywords() {
+      return poisonedTokenizerMap;
+    },
+  };
+  const mockAutofillProvider = {
+    name: "UrlbarProviderRestrictKeywordsAutofill",
+    async isActive(ctx) {
+      const map = await MockUrlbarTokenizer.getL10nRestrictKeywords();
+      const trimmed = ctx.searchString.trim().toLowerCase();
+      // Mirrors Firefox UrlbarProviderRestrictKeywordsAutofill.sys.mjs:51 which throws on null!
+      return [...map.values()]
+        .flat()
+        .some(kw => `@${kw.toLowerCase()}`.startsWith(trimmed));
+    },
+  };
+  registered.set(mockAutofillProvider.name, mockAutofillProvider);
+  const mockManager = {
+    getProvider: name => registered.get(name),
+    registerProvider(p) {
+      registered.set(p.name, p);
+    },
+    unregisterProvider(p) {
+      registered.delete(p.name);
+    },
+  };
+
+  const h = await createStoreHarness();
+  try {
+    const origDefine = globalThis.ChromeUtils.defineESModuleGetters;
+    globalThis.ChromeUtils = {
+      defineESModuleGetters: origDefine,
+      importESModule(spec) {
+        if (spec.includes("UrlbarProvidersManager")) {
+          return { ProvidersManager: { getInstanceForSap: () => mockManager } };
+        }
+        if (spec.includes("UrlbarUtils")) {
+          return { UrlbarProvider: MockUrlbarProvider };
+        }
+        if (spec.includes("UrlbarShared")) {
+          return { UrlbarShared: MockUrlbarShared };
+        }
+        if (spec.includes("UrlbarResult")) {
+          return { UrlbarResult: MockUrlbarResult };
+        }
+        if (spec.includes("UrlbarTokenizer")) {
+          return { UrlbarTokenizer: MockUrlbarTokenizer };
+        }
+        throw new Error(`Unexpected module: ${spec}`);
+      },
+    };
+
+    const mod = await import(
+      `../src/resources/zen-tab-archive/TabArchive.sys.mjs?poison=${Date.now()}-${Math.random()}`
+    );
+    const { TabArchive } = mod;
+
+    // Private window typing "@nu" must NOT match null -> "@null"
+    assert.equal(
+      await mockAutofillProvider.isActive({ isPrivate: true, searchString: "@nu" }),
+      false
+    );
+    // Underlying tokenizer map must already be purged of `[null]`
+    assert.equal(poisonedTokenizerMap.has(ARCHIVE_RESTRICT_TOKEN), false);
+
+    // Re-poison before live unload to verify cleanup purges it too
+    poisonedTokenizerMap.set(ARCHIVE_RESTRICT_TOKEN, [null]);
+    const seenByWin1 = [];
+    const seenByWin2 = [];
+    const win1 = { closed: false };
+    const win2 = { closed: false };
+    TabArchive.registerWindow(win1, {
+      getProtectedSyncIds: () => ["sync-active-w1"],
+      async scanAndArchive({ protectedSyncIds }) {
+        seenByWin1.push([...protectedSyncIds]);
+        protectedSyncIds.add("sync-archived-w1");
+        return [makeEntry("archived-1")];
+      },
+    });
+    TabArchive.registerWindow(win2, {
+      getProtectedSyncIds: () => ["sync-active-w2"],
+      async scanAndArchive({ protectedSyncIds }) {
+        seenByWin2.push([...protectedSyncIds]);
+        return [];
+      },
+    });
+    TabArchive.startupDone();
+
+    await TabArchive.runAutoArchiveSweep({ force: true });
+    assert.equal(seenByWin1[0].includes("sync-active-w2"), true);
+    assert.equal(seenByWin2[0].includes("sync-active-w1"), true);
+    assert.equal(seenByWin2[0].includes("sync-archived-w1"), true);
+
+    // Live unload must restore origGetKeywords AND purge poisoned `[null]` so Firefox won't crash
+    TabArchive.unregisterWindow(win1, { deactivateIfEmpty: true });
+    TabArchive.unregisterWindow(win2, { deactivateIfEmpty: true });
+    await Promise.resolve();
+    assert.equal(poisonedTokenizerMap.has(ARCHIVE_RESTRICT_TOKEN), false);
+    assert.equal(
+      await mockAutofillProvider.isActive({ isPrivate: false, searchString: "@ta" }),
+      true
+    );
+  } finally {
+    await h.cleanup();
+  }
+});

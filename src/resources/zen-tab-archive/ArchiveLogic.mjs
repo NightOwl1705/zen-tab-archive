@@ -802,6 +802,9 @@ export function isTabAutoArchiveEligibleBase(
     desc.isLiveFolderItem ||
     desc.undiscardable ||
     desc.zenModeActive ||
+    desc.isSpaceLocked ||
+    desc.hasActiveWebRTC ||
+    desc.protectedSyncTab ||
     desc.excluded
   ) {
     return false;
