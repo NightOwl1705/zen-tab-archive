@@ -130,9 +130,27 @@ class TabArchiveStore {
     });
   }
 
+  #hasInvalidCustomArchiveAfter() {
+    const prefValue = Services.prefs
+      .getStringPref(PREF_BRANCH + "archive-after", "12h")
+      .trim()
+      .toLowerCase();
+    if (prefValue !== "custom") {
+      return false;
+    }
+    const customValue = Services.prefs.getStringPref(PREF_BRANCH + "custom-archive-after", "12h");
+    const parsed = parseDuration(customValue);
+    return typeof parsed !== "number" || parsed <= 0;
+  }
+
   getRetentionMs() {
     const prefValue = Services.prefs.getStringPref(PREF_BRANCH + "retention", "30d");
     const customValue = Services.prefs.getStringPref(PREF_BRANCH + "custom-retention", "30d");
+    // Never fall back to a shorter default retention and wipe older entries
+    // while the user has a typo or half-typed custom retention string.
+    if (prefValue.trim().toLowerCase() === "custom" && parseDuration(customValue) === undefined) {
+      return null;
+    }
     return resolveDurationMs(prefValue, customValue, DEFAULT_RETENTION_MS, {
       allowNever: true,
       minMs: MS.h,
@@ -253,6 +271,15 @@ class TabArchiveStore {
     }
   }
 
+  #unregisterL10n() {
+    try {
+      const registry = L10nRegistry.getInstance();
+      if (registry.hasSource(L10N_SOURCE)) {
+        registry.removeSources([L10N_SOURCE]);
+      }
+    } catch {}
+  }
+
   // --- URL Bar Provider ------------------------------------------------------
 
   #registerUrlbarProvider() {
@@ -296,9 +323,9 @@ class TabArchiveStore {
       const cleanups = [unpatchShared];
       let origGetKeywords = null;
       if (typeof UrlbarTokenizer?.getL10nRestrictKeywords === "function") {
-        origGetKeywords = UrlbarTokenizer.getL10nRestrictKeywords.bind(UrlbarTokenizer);
-        UrlbarTokenizer.getL10nRestrictKeywords = async () => {
-          const base = await origGetKeywords();
+        origGetKeywords = UrlbarTokenizer.getL10nRestrictKeywords;
+        const wrappedGetKeywords = async function () {
+          const base = await origGetKeywords.call(UrlbarTokenizer);
           if (!(base instanceof Map)) {
             return base;
           }
@@ -310,8 +337,11 @@ class TabArchiveStore {
           }
           return copy;
         };
+        UrlbarTokenizer.getL10nRestrictKeywords = wrappedGetKeywords;
         cleanups.push(() => {
-          UrlbarTokenizer.getL10nRestrictKeywords = origGetKeywords;
+          if (UrlbarTokenizer.getL10nRestrictKeywords === wrappedGetKeywords) {
+            UrlbarTokenizer.getL10nRestrictKeywords = origGetKeywords;
+          }
         });
       }
 
@@ -319,7 +349,7 @@ class TabArchiveStore {
       const restrictProvider = manager.getProvider?.("UrlbarProviderRestrictKeywords");
       if (typeof restrictProvider?.startQuery === "function") {
         const origStartQuery = restrictProvider.startQuery;
-        restrictProvider.startQuery = function (queryContext, addCallback, controller) {
+        const wrappedStartQuery = function (queryContext, addCallback, controller) {
           if (!queryContext?.isPrivate) {
             return origStartQuery.call(this, queryContext, addCallback, controller);
           }
@@ -331,8 +361,11 @@ class TabArchiveStore {
           };
           return origStartQuery.call(this, queryContext, filteredAdd, controller);
         };
+        restrictProvider.startQuery = wrappedStartQuery;
         cleanups.push(() => {
-          restrictProvider.startQuery = origStartQuery;
+          if (restrictProvider.startQuery === wrappedStartQuery) {
+            restrictProvider.startQuery = origStartQuery;
+          }
         });
       }
 
@@ -340,14 +373,14 @@ class TabArchiveStore {
       if (typeof autofillProvider?.isActive === "function") {
         const origIsActive = autofillProvider.isActive;
         const origStartQuery = autofillProvider.startQuery;
-        autofillProvider.isActive = async function (queryContext) {
+        const wrappedIsActive = async function (queryContext) {
           if (
             queryContext?.isPrivate &&
             origGetKeywords &&
             typeof queryContext.searchString === "string"
           ) {
             const trimmed = queryContext.searchString.trim().toLowerCase();
-            const base = await origGetKeywords();
+            const base = await origGetKeywords.call(UrlbarTokenizer);
             const matchesBase =
               base instanceof Map &&
               [...base.values()]
@@ -359,8 +392,10 @@ class TabArchiveStore {
           }
           return origIsActive.call(this, queryContext);
         };
+        autofillProvider.isActive = wrappedIsActive;
+        let wrappedAutofillStartQuery = null;
         if (typeof origStartQuery === "function") {
-          autofillProvider.startQuery = function (queryContext, addCallback, controller) {
+          wrappedAutofillStartQuery = function (queryContext, addCallback, controller) {
             if (!queryContext?.isPrivate) {
               return origStartQuery.call(this, queryContext, addCallback, controller);
             }
@@ -372,10 +407,16 @@ class TabArchiveStore {
             };
             return origStartQuery.call(this, queryContext, filteredAdd, controller);
           };
+          autofillProvider.startQuery = wrappedAutofillStartQuery;
         }
         cleanups.push(() => {
-          autofillProvider.isActive = origIsActive;
-          if (typeof origStartQuery === "function") {
+          if (autofillProvider.isActive === wrappedIsActive) {
+            autofillProvider.isActive = origIsActive;
+          }
+          if (
+            wrappedAutofillStartQuery &&
+            autofillProvider.startQuery === wrappedAutofillStartQuery
+          ) {
             autofillProvider.startQuery = origStartQuery;
           }
         });
@@ -602,7 +643,7 @@ class TabArchiveStore {
             return;
           }
           const win =
-            details?.element?.documentGlobal ??
+            details?.element?.ownerGlobal ??
             controller?.browserWindow ??
             lazy.BrowserWindowTracker.getTopWindow({ private: false });
           const where = details?.event ? controller?.whereToOpen?.(details.event) : "current";
@@ -722,6 +763,14 @@ class TabArchiveStore {
     workspaceId,
     { ignoreGlobalEnabled = false, ignoreSpaceDisabled = false } = {}
   ) {
+    const setting = workspaceId ? this.workspaceSettings?.[workspaceId] : null;
+    const inheritsGlobal =
+      !setting ||
+      setting.mode === "default" ||
+      (setting.mode === "disabled" && ignoreSpaceDisabled);
+    if (inheritsGlobal && this.#hasInvalidCustomArchiveAfter()) {
+      return null;
+    }
     return resolveSpaceThresholdMs(workspaceId, this.workspaceSettings, {
       globalEnabled: this.isAutoArchiveEnabled(),
       globalThresholdMs: this.getThresholdMs(),
@@ -800,6 +849,9 @@ class TabArchiveStore {
 
   add(entries) {
     return this.#enqueue(async () => {
+      if (!Array.isArray(entries) || !entries.length) {
+        return;
+      }
       await this.load();
       const ids = new Set(this.entries.map(entry => entry.id));
       for (const entry of entries) {
@@ -860,6 +912,7 @@ class TabArchiveStore {
     this.#deactivated = false;
     this.#windows.set(window, hooks);
     if (wasEmpty && !this.#shuttingDown) {
+      this.#registerL10n();
       if (!this.#urlbarProvider) {
         this.#registerUrlbarProvider();
       }
@@ -874,11 +927,12 @@ class TabArchiveStore {
       this.#sweepTimer.cancel();
       this.#startupTimer.cancel();
       this.#unregisterUrlbarProvider();
+      this.#unregisterL10n();
     }
   }
 
   startupDone() {
-    if (this.#startupDone) {
+    if (this.#startupDone || this.#deactivated || this.#shuttingDown) {
       return;
     }
     this.#startupDone = true;
@@ -1019,6 +1073,19 @@ class TabArchiveStore {
     }
   }
 
+  #notifyUrlbarSuggestionsChanged() {
+    for (const [win, hooks] of [...this.#windows]) {
+      if (win.closed || !hooks?.onUrlbarSuggestionsChanged) {
+        continue;
+      }
+      try {
+        hooks.onUrlbarSuggestionsChanged();
+      } catch (e) {
+        console.error("Zen Tab Archive: failed to refresh URL bar suggestions", e);
+      }
+    }
+  }
+
   /**
    * Runs one auto-archive pass across all registered normal windows (or a single workspace).
    * Returns the total number of tabs archived (0 when ask-before-archive queues tabs instead).
@@ -1105,14 +1172,34 @@ class TabArchiveStore {
         const val = Services.prefs.getStringPref(data, "").trim().toLowerCase();
         if (val !== "custom" && this.#startupDone && this.isAutoArchiveEnabled()) {
           this.runAutoArchiveSweep().catch(console.error);
+        } else {
+          this.refreshPendingBuckets({ notifyNew: false });
         }
-      } else if (data === PREF_BRANCH + "custom-archive-after" || data === PREF_BRANCH + "enabled") {
+      } else if (data === PREF_BRANCH + "custom-archive-after") {
+        this.#rescheduleTimer();
+        const mode = Services.prefs
+          .getStringPref(PREF_BRANCH + "archive-after", "12h")
+          .trim()
+          .toLowerCase();
+        if (
+          mode === "custom" &&
+          !this.#hasInvalidCustomArchiveAfter() &&
+          this.#startupDone &&
+          this.isAutoArchiveEnabled()
+        ) {
+          this.runAutoArchiveSweep().catch(console.error);
+        } else {
+          this.refreshPendingBuckets({ notifyNew: false });
+        }
+      } else if (data === PREF_BRANCH + "enabled") {
         this.#rescheduleTimer();
         if (this.#startupDone && this.isAutoArchiveEnabled()) {
           this.runAutoArchiveSweep().catch(console.error);
         } else {
           this.refreshPendingBuckets({ notifyNew: false });
         }
+      } else if (data === PREF_BRANCH + "urlbar-suggestions") {
+        this.#notifyUrlbarSuggestionsChanged();
       } else if (
         data === PREF_BRANCH + "ask-before-archive" ||
         data === PREF_BRANCH + "excluded-domains" ||
@@ -1127,7 +1214,14 @@ class TabArchiveStore {
           this.prune().catch(console.error);
         }
       } else if (data === PREF_BRANCH + "custom-retention") {
-        this.prune().catch(console.error);
+        const mode = Services.prefs
+          .getStringPref(PREF_BRANCH + "retention", "30d")
+          .trim()
+          .toLowerCase();
+        const raw = Services.prefs.getStringPref(data, "");
+        if (mode === "custom" && parseDuration(raw) !== undefined) {
+          this.prune().catch(console.error);
+        }
       }
       return;
     }

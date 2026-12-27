@@ -17,6 +17,7 @@ import {
   dedupeArchiveEntries,
   extractDomainForExclusion,
   extractUrlForExclusion,
+  formatDurationInput,
   formatDurationShort,
   getLastArchivedBatch,
   getSplitGroupPeers,
@@ -366,6 +367,11 @@ async function createStoreHarness(initialPrefs = {}) {
       registerSources(sources) {
         for (const s of sources) {
           l10nSources.set(s.name, s);
+        }
+      },
+      removeSources(names) {
+        for (const name of names) {
+          l10nSources.delete(name);
         }
       },
     }),
@@ -2089,4 +2095,124 @@ test("snooze deadlines, pending bucket grouping, and ask-before-archive store or
   } finally {
     await h.cleanup();
   }
+});
+
+test("formatDurationInput round-trips compound durations and groupPendingDescriptors uses stable IDs", () => {
+  for (const ms of [30 * MS.m, 90 * MS.m, 12 * MS.h, 36 * MS.h, 3 * MS.d, 7 * MS.d, 45 * MS.m]) {
+    const formatted = formatDurationInput(ms);
+    assert.ok(formatted);
+    assert.equal(parseDuration(formatted), ms, `Expected ${formatted} to round-trip to ${ms}`);
+  }
+  assert.equal(formatDurationInput(0), null);
+  assert.equal(formatDurationInput(-5), null);
+  assert.equal(formatDurationInput(Number.NaN), null);
+
+  const d1 = makeTabDesc({ id: "t-1", url: "https://a.example", lastAccessed: 1000 });
+  const d2 = makeTabDesc({ id: "t-2", url: "https://b.example", lastAccessed: 2000 });
+  const before = groupPendingDescriptors([d1, d2]);
+  const after = groupPendingDescriptors([d2]);
+  assert.equal(before[1].key, "tab:t-2");
+  assert.equal(after[0].key, "tab:t-2");
+});
+
+test("TabArchive protects against invalid custom-retention/custom-archive-after, handles urlbar pref, and cleans up safely on live unload", async () => {
+  const h = await createStoreHarness({
+    "zen.tab-archive.retention": "custom",
+    "zen.tab-archive.custom-retention": "365d",
+    "zen.tab-archive.archive-after": "custom",
+    "zen.tab-archive.custom-archive-after": "30d",
+  });
+  try {
+    const { TabArchive, prefs, timers, l10nSources } = h;
+    const now = Date.now();
+    await TabArchive.add([makeEntry("old-90d", { archivedAt: now - 90 * MS.d })]);
+    assert.ok(TabArchive.get("old-90d"));
+
+    let sweeps = 0;
+    let urlbarRefreshes = 0;
+    const win = { closed: false };
+    TabArchive.registerWindow(win, {
+      async scanAndArchive() {
+        sweeps++;
+        return [];
+      },
+      onUrlbarSuggestionsChanged() {
+        urlbarRefreshes++;
+      },
+    });
+    TabArchive.startupDone();
+
+    // Typo or half-typed custom-retention ("2y" or "") must NOT fall back to 30d and wipe entries
+    prefs.set("zen.tab-archive.custom-retention", "2y");
+    assert.equal(TabArchive.getRetentionMs(), null);
+    TabArchive.observe(null, "nsPref:changed", "zen.tab-archive.custom-retention");
+    await TabArchive.prune();
+    assert.ok(TabArchive.get("old-90d"));
+
+    prefs.set("zen.tab-archive.custom-retention", "");
+    assert.equal(TabArchive.getRetentionMs(), null);
+    await TabArchive.prune();
+    assert.ok(TabArchive.get("old-90d"));
+
+    // Invalid custom-archive-after pauses global-inheriting Spaces without sweeping at 12h fallback,
+    // while explicit per-Space custom thresholds keep working.
+    await TabArchive.setWorkspaceSetting("ws-custom", { mode: "custom", archiveAfter: "2h" });
+    prefs.set("zen.tab-archive.custom-archive-after", "2 days");
+    TabArchive.observe(null, "nsPref:changed", "zen.tab-archive.custom-archive-after");
+    await new Promise(r => setTimeout(r, 10));
+    assert.equal(sweeps, 0);
+    assert.equal(TabArchive.getEffectiveThresholdMs("ws-default"), null);
+    assert.equal(TabArchive.getEffectiveThresholdMs("ws-custom"), 2 * MS.h);
+
+    // Valid custom-archive-after resumes sweeping
+    prefs.set("zen.tab-archive.custom-archive-after", "10d");
+    TabArchive.observe(null, "nsPref:changed", "zen.tab-archive.custom-archive-after");
+    await new Promise(r => setTimeout(r, 10));
+    assert.equal(sweeps, 1);
+    assert.equal(TabArchive.getEffectiveThresholdMs("ws-default"), 10 * MS.d);
+
+    // urlbar-suggestions pref notifies registered windows
+    prefs.set("zen.tab-archive.urlbar-suggestions", false);
+    TabArchive.observe(null, "nsPref:changed", "zen.tab-archive.urlbar-suggestions");
+    assert.equal(urlbarRefreshes, 1);
+
+    // Live unload unregisters L10n source and suppresses startupDone; re-register restores L10n
+    assert.equal(l10nSources.has("zen-tab-archive"), true);
+    TabArchive.unregisterWindow(win, { deactivateIfEmpty: true });
+    assert.equal(l10nSources.has("zen-tab-archive"), false);
+    const startupBefore = timers[1].delay;
+    TabArchive.startupDone();
+    assert.equal(timers[1].delay, startupBefore);
+
+    TabArchive.registerWindow(win, {
+      onUrlbarSuggestionsChanged() {
+        urlbarRefreshes++;
+      },
+    });
+    assert.equal(l10nSources.has("zen-tab-archive"), true);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("patchUrlbarShared cleanup preserves downstream mod wrappers", () => {
+  const baseModes = [{ source: 4, restrict: "%" }];
+  const mockShared = {
+    RESULT_SOURCE: Object.freeze({ TABS: 4 }),
+    _resultSourceNamesBySource: null,
+    get LOCAL_SEARCH_MODES() {
+      return baseModes;
+    },
+  };
+  const unpatch = patchUrlbarShared(mockShared, () => true);
+  const downstreamGetter = () => [...baseModes, { source: 77, restrict: "!" }];
+  Object.defineProperty(mockShared, "LOCAL_SEARCH_MODES", {
+    configurable: true,
+    get: downstreamGetter,
+  });
+  unpatch();
+  assert.equal(
+    Object.getOwnPropertyDescriptor(mockShared, "LOCAL_SEARCH_MODES").get,
+    downstreamGetter
+  );
 });

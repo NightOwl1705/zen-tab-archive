@@ -156,6 +156,8 @@ zen-tab-archive-toast-domain-excluded = { $domain } excluded from auto-archive
 zen-tab-archive-toast-domain-unexcluded = { $domain } removed from exclusion list
 
 urlbar-search-mode-archived = Archived
+urlbar-search-mode-archived-button =
+    .label = Archived
 zen-tab-archive-urlbar-placeholder =
     .placeholder = Search archived tabs in this Space
     .aria-label = Search archived tabs in this Space

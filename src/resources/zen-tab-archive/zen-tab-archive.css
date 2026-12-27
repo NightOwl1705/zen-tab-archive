@@ -867,6 +867,10 @@ menuitem[data-l10n-id="zen-tab-archive-library-clear-matching"] {
 
   @media (prefers-reduced-motion: reduce) {
     transition: none;
+
+    .zen-tab-archive-pending-space-group.collapsed & {
+      transition: none;
+    }
   }
 }
 

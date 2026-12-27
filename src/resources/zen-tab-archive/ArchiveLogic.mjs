@@ -124,7 +124,8 @@ export function parseDuration(input) {
   if (!Number.isFinite(value) || value <= 0) {
     return undefined;
   }
-  return Math.round(value * MS[unit]);
+  const result = Math.round(value * MS[unit]);
+  return Number.isFinite(result) && result > 0 ? result : undefined;
 }
 
 /**
@@ -182,6 +183,27 @@ export function formatDurationShort(ms) {
   const days = Math.floor(totalHours / 24);
   const remHours = totalHours % 24;
   return remHours ? `${days}d ${remHours}h` : `${days}d`;
+}
+
+/**
+ * Formats a positive millisecond duration as a single-unit string guaranteed to
+ * round-trip cleanly through `parseDuration()` (e.g. "90m", "12h", "7d").
+ * Returns null if ms <= 0 or non-finite.
+ *
+ * @param {number} ms
+ * @returns {string|null}
+ */
+export function formatDurationInput(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) {
+    return null;
+  }
+  for (const unit of ["w", "d", "h", "m"]) {
+    const size = MS[unit];
+    if (ms >= size && ms % size === 0) {
+      return `${ms / size}${unit}`;
+    }
+  }
+  return `${Math.max(1, Math.round(ms / MS.m))}m`;
 }
 
 /**
@@ -987,9 +1009,13 @@ export function groupPendingDescriptors(descriptors) {
       item.descriptors.push(desc);
       item.latestLastAccessed = Math.max(item.latestLastAccessed, desc.lastAccessed || 0);
     } else {
+      const stableId =
+        desc.id !== undefined && desc.id !== null && desc.id !== ""
+          ? `tab:${desc.id}`
+          : `tab:${i}:${desc.url || ""}`;
       items.push({
         type: "tab",
-        key: `tab:${i}:${desc.url || ""}`,
+        key: stableId,
         workspaceId: desc.workspaceId || "",
         splitGroupId: null,
         descriptors: [desc],
@@ -1146,43 +1172,50 @@ export function patchUrlbarShared(UrlbarShared, isEnabled) {
     return () => {};
   }
 
-  UrlbarShared.RESULT_SOURCE = Object.freeze({
+  const patchedResultSource = Object.freeze({
     ...origResultSource,
     ARCHIVED: ARCHIVE_RESULT_SOURCE,
   });
+  UrlbarShared.RESULT_SOURCE = patchedResultSource;
   UrlbarShared._resultSourceNamesBySource = null;
 
+  const patchedGetter = function () {
+    const base = origLocalModesDesc.get.call(this);
+    if (!isEnabled()) {
+      return base;
+    }
+    return [
+      ...base,
+      {
+        source: ARCHIVE_RESULT_SOURCE,
+        restrict: ARCHIVE_RESTRICT_TOKEN,
+        icon: "chrome://browser/skin/zen-icons/save.svg",
+        pref: "shortcuts.tabs",
+        telemetryLabel: "archived",
+        // SearchModeSwitcher.#getSearchModeLabel only queries browser/browser.ftl,
+        // so use a guaranteed built-in key as a crash-proof fallback; Zen's pill
+        // uses `urlbar-search-mode-${sourceName}` (`urlbar-search-mode-archived`).
+        uiLabel: "urlbar-searchmode-tabs4",
+      },
+    ];
+  };
   Object.defineProperty(UrlbarShared, "LOCAL_SEARCH_MODES", {
     configurable: true,
     enumerable: origLocalModesDesc.enumerable ?? true,
-    get() {
-      const base = origLocalModesDesc.get.call(this);
-      if (!isEnabled()) {
-        return base;
-      }
-      return [
-        ...base,
-        {
-          source: ARCHIVE_RESULT_SOURCE,
-          restrict: ARCHIVE_RESTRICT_TOKEN,
-          icon: "chrome://browser/skin/zen-icons/save.svg",
-          pref: "shortcuts.tabs",
-          telemetryLabel: "archived",
-          // SearchModeSwitcher.#getSearchModeLabel only queries browser/browser.ftl,
-          // so use a guaranteed built-in key as a crash-proof fallback; Zen's pill
-          // uses `urlbar-search-mode-${sourceName}` (`urlbar-search-mode-archived`).
-          uiLabel: "urlbar-searchmode-tabs4",
-        },
-      ];
-    },
+    get: patchedGetter,
   });
   UrlbarShared.__zenTabArchivePatched = true;
 
   return () => {
     try {
-      UrlbarShared.RESULT_SOURCE = origResultSource;
-      UrlbarShared._resultSourceNamesBySource = null;
-      Object.defineProperty(UrlbarShared, "LOCAL_SEARCH_MODES", origLocalModesDesc);
+      if (UrlbarShared.RESULT_SOURCE === patchedResultSource) {
+        UrlbarShared.RESULT_SOURCE = origResultSource;
+        UrlbarShared._resultSourceNamesBySource = null;
+      }
+      const currentDesc = Object.getOwnPropertyDescriptor(UrlbarShared, "LOCAL_SEARCH_MODES");
+      if (currentDesc?.get === patchedGetter) {
+        Object.defineProperty(UrlbarShared, "LOCAL_SEARCH_MODES", origLocalModesDesc);
+      }
       delete UrlbarShared.__zenTabArchivePatched;
     } catch {}
   };
