@@ -20,7 +20,10 @@ import {
 const XUL_NS = "http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul";
 const HTML_NS = "http://www.w3.org/1999/xhtml";
 
-function cssEscape(value) {
+function cssEscape(value, win = null) {
+  if (typeof win?.CSS?.escape === "function") {
+    return win.CSS.escape(value);
+  }
   if (typeof globalThis.CSS?.escape === "function") {
     return globalThis.CSS.escape(value);
   }
@@ -1070,7 +1073,7 @@ export function createPendingReviewPanel({ document, window, store, engine }) {
 
     if (focusKey) {
       const nextRow = listEl.querySelector(
-        `.zen-tab-archive-pending-row[data-item-key="${cssEscape(focusKey)}"]`
+        `.zen-tab-archive-pending-row[data-item-key="${cssEscape(focusKey, window)}"]`
       );
       const focusTarget = focusWasCheck
         ? nextRow?.querySelector(".zen-tab-archive-pending-check") || nextRow
@@ -1091,7 +1094,7 @@ export function createPendingReviewPanel({ document, window, store, engine }) {
     const activeWs = engine.getActiveWorkspaceId() || "";
     if (activeWs) {
       const btn = document.querySelector(
-        `.zen-workspace-pinned-tabs-section[zen-workspace-id="${cssEscape(activeWs)}"] .zen-tab-archive-pending-button:not([hidden])`
+        `.zen-workspace-pinned-tabs-section[zen-workspace-id="${cssEscape(activeWs, window)}"] .zen-tab-archive-pending-button:not([hidden])`
       );
       if (isVisibleAnchor(btn)) {
         return { btn, wsId: activeWs };
@@ -1105,7 +1108,7 @@ export function createPendingReviewPanel({ document, window, store, engine }) {
     const candidates = [
       activeWs
         ? document.querySelector(
-            `zen-workspace[id="${cssEscape(activeWs)}"] .zen-current-workspace-indicator`
+            `zen-workspace[id="${cssEscape(activeWs, window)}"] .zen-current-workspace-indicator`
           )
         : null,
       document.querySelector("zen-workspace[active] .zen-current-workspace-indicator:not([hidden])"),

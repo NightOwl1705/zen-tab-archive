@@ -61,7 +61,10 @@ function loadTabStateFlusher() {
   return null;
 }
 
-function cssEscape(value) {
+function cssEscape(value, win = null) {
+  if (typeof win?.CSS?.escape === "function") {
+    return win.CSS.escape(value);
+  }
   if (typeof globalThis.CSS?.escape === "function") {
     return globalThis.CSS.escape(value);
   }
@@ -102,6 +105,14 @@ export function createTabEngine(deps) {
   const E10SUtils = deps.E10SUtils ?? window.E10SUtils ?? globalThis.E10SUtils;
   const gBrowser = deps.gBrowser ?? window.gBrowser;
   const flusher = deps.flusher !== undefined ? deps.flusher : loadTabStateFlusher();
+  const scheduleTimeout = (fn, ms) =>
+    typeof window?.setTimeout === "function"
+      ? window.setTimeout(fn, ms)
+      : globalThis.setTimeout(fn, ms);
+  const cancelTimeout = id =>
+    typeof window?.clearTimeout === "function"
+      ? window.clearTimeout(id)
+      : globalThis.clearTimeout(id);
   const PREF = store.prefBranch;
 
   // Per-window state (isolated per factory call for clean multi-window & hot-reload).
@@ -280,7 +291,7 @@ export function createTabEngine(deps) {
         ? [...toastContainer.children].find(
             child =>
               child._messageId === messageId ||
-              child.querySelector(`label[data-l10n-id="${cssEscape(messageId)}"]`)
+              child.querySelector(`label[data-l10n-id="${cssEscape(messageId, window)}"]`)
           )
         : null;
       if (toastEl) {
@@ -1666,7 +1677,7 @@ export function createTabEngine(deps) {
           let hoverTimer = null;
           const clearHoverTimer = () => {
             if (hoverTimer) {
-              clearTimeout(hoverTimer);
+              cancelTimeout(hoverTimer);
               hoverTimer = null;
             }
           };
@@ -1683,7 +1694,7 @@ export function createTabEngine(deps) {
               return;
             }
             const delay = Math.max(0, Services?.prefs?.getIntPref?.("ui.tooltip.delay_ms", 500) ?? 500);
-            hoverTimer = setTimeout(() => {
+            hoverTimer = scheduleTimeout(() => {
               hoverTimer = null;
               if (btn.isConnected && btn.matches(":hover") && !btn.hasAttribute("open")) {
                 btn.setAttribute("expanded", "true");
@@ -1830,9 +1841,9 @@ export function createTabEngine(deps) {
       return;
     }
     if (pendingRefreshTimer) {
-      clearTimeout(pendingRefreshTimer);
+      cancelTimeout(pendingRefreshTimer);
     }
-    pendingRefreshTimer = setTimeout(() => {
+    pendingRefreshTimer = scheduleTimeout(() => {
       pendingRefreshTimer = null;
       refreshPendingBucket({ notifyNew: false });
     }, delayMs);
@@ -1935,7 +1946,7 @@ export function createTabEngine(deps) {
     pendingPanelController = controller;
     onCleanup(() => {
       if (pendingRefreshTimer) {
-        clearTimeout(pendingRefreshTimer);
+        cancelTimeout(pendingRefreshTimer);
         pendingRefreshTimer = null;
       }
       clearPendingBucketUI();
