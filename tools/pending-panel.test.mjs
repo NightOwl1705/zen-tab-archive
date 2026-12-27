@@ -350,15 +350,7 @@ function createHarness({ descriptors, spaces, activeWorkspaceId = "ws-a", archiv
   document.documentElement.append(anchorA, anchorB);
 
   let controller;
-  controller = createPendingReviewPanel({
-    document,
-    window: {},
-    store: {
-      getUrlExclusionState: url => ({ url, exact: false, matched: false }),
-      getDomainExclusionState: () => ({ domain: "example.com", exact: false, matched: false }),
-      toggleExcludedUrl: () => ({ changed: true, excluded: true }),
-      toggleExcludedDomain: () => ({ changed: true, excluded: true, domain: "example.com" }),
-    },
+  const engine = {
     getPendingDescriptors: () => pending,
     getSeenPendingTabs: () => seen,
     syncPendingSeparatorButtons: () => {
@@ -367,7 +359,7 @@ function createHarness({ descriptors, spaces, activeWorkspaceId = "ws-a", archiv
     refreshPendingBucket: () => {
       controller.refreshIfOpen();
     },
-    getSpaces: () => spaces,
+    spaces: () => spaces,
     getActiveWorkspaceId: () => activeWorkspaceId,
     selectTab: tab => selected.push(tab),
     keepTabsOpen: tabs => {
@@ -391,7 +383,7 @@ function createHarness({ descriptors, spaces, activeWorkspaceId = "ws-a", archiv
       return tabs.map(t => ({ id: t.id }));
     },
     pinPendingTab: () => {},
-    excludeTabs: () => {},
+    setTabsExcluded: () => {},
     getTabUrlForExclusion: tab => tab.url,
     toast: () => {},
     hidePendingToast: () => {},
@@ -399,6 +391,17 @@ function createHarness({ descriptors, spaces, activeWorkspaceId = "ws-a", archiv
     writeSortPref: () => {},
     hostOf: url => new URL(url).hostname,
     relativeAgeText: () => "12h ago",
+  };
+  controller = createPendingReviewPanel({
+    document,
+    window: {},
+    store: {
+      getUrlExclusionState: url => ({ url, exact: false, matched: false }),
+      getDomainExclusionState: () => ({ domain: "example.com", exact: false, matched: false }),
+      toggleExcludedUrl: () => ({ changed: true, excluded: true }),
+      toggleExcludedDomain: () => ({ changed: true, excluded: true, domain: "example.com" }),
+    },
+    engine,
   });
 
   return {

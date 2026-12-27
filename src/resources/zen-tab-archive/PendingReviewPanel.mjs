@@ -38,7 +38,12 @@ function setMenuChecked(item, checked) {
 /**
  * Mounts and controls the Pending Archive Review Panel inside a browser window.
  *
- * @param {object} deps
+ * @param {{
+ *   document: Document,
+ *   window: Window,
+ *   store: object,
+ *   engine: object,
+ * }} deps
  * @returns {{
  *   isOpen: () => boolean,
  *   toggle: (anchor: Element|null, workspaceId: string) => void,
@@ -48,34 +53,8 @@ function setMenuChecked(item, checked) {
  *   destroy: () => void,
  * }|null}
  */
-export function createPendingReviewPanel(deps) {
-  const {
-    document,
-    window,
-    store,
-    zenIcons = "chrome://browser/skin/zen-icons/",
-    getPendingDescriptors,
-    getSeenPendingTabs,
-    syncPendingSeparatorButtons,
-    refreshPendingBucket,
-    getSpaces,
-    getActiveWorkspaceId,
-    selectTab,
-    keepTabsOpen,
-    snoozeTabs,
-    promptCustomDelay,
-    archiveTabs,
-    pinPendingTab,
-    excludeTabs,
-    getTabUrlForExclusion,
-    toast,
-    hidePendingToast,
-    readSortPref,
-    writeSortPref,
-    hostOf,
-    relativeAgeText,
-  } = deps;
-
+export function createPendingReviewPanel({ document, window, store, engine }) {
+  const zenIcons = engine.zenIcons ?? "chrome://browser/skin/zen-icons/";
   const popupSet = document.getElementById("mainPopupSet");
   if (!popupSet) {
     return null;
@@ -137,7 +116,7 @@ export function createPendingReviewPanel(deps) {
   const collapsedSpaces = new Set();
 
   const normalizeSort = raw => (PENDING_SORT_MODES.includes(raw) ? raw : "newest");
-  let sortMode = normalizeSort(readSortPref());
+  let sortMode = normalizeSort(engine.readSortPref());
 
   const titleEl = el("html:span", {
     class: "zen-tab-archive-pending-title",
@@ -369,14 +348,14 @@ export function createPendingReviewPanel(deps) {
     }
     sortMode = mode;
     try {
-      writeSortPref(mode);
+      engine.writeSortPref(mode);
     } catch {}
     lastSelectedKey = null;
     renderPanel();
   });
 
   const visibleDescriptors = () => {
-    const descriptors = getPendingDescriptors();
+    const descriptors = engine.getPendingDescriptors();
     if (scopeMode === "all" || !scopeWorkspaceId) {
       return descriptors;
     }
@@ -395,7 +374,7 @@ export function createPendingReviewPanel(deps) {
       const ms = parseDuration(preset);
       if (ms && delayTargets.length) {
         lastSelectedKey = null;
-        snoozeTabs(delayTargets, ms, { showFeedback: true });
+        engine.snoozeTabs(delayTargets, ms, { showFeedback: true });
       }
       return true;
     }
@@ -403,7 +382,7 @@ export function createPendingReviewPanel(deps) {
       if (delayTargets.length) {
         const targets = [...delayTargets];
         panel.hidePopup();
-        promptCustomDelay(targets);
+        engine.promptCustomDelay(targets);
       }
       return true;
     }
@@ -421,7 +400,7 @@ export function createPendingReviewPanel(deps) {
     delayAllBtn.disabled = true;
     archiveAllBtn.disabled = true;
     try {
-      const archived = await archiveTabs(tabs, { reason: "manual", showToast: true });
+      const archived = await engine.archiveTabs(tabs, { reason: "manual", showToast: true });
       if (clearSelection && archived?.length) {
         selectedTabs.clear();
         lastSelectedKey = null;
@@ -429,7 +408,7 @@ export function createPendingReviewPanel(deps) {
       return archived;
     } finally {
       archivingInProgress = false;
-      refreshPendingBucket({ notifyNew: false });
+      engine.refreshPendingBucket({ notifyNew: false });
     }
   }
 
@@ -448,31 +427,31 @@ export function createPendingReviewPanel(deps) {
         break;
       case "keep":
         lastSelectedKey = null;
-        keepTabsOpen(tabs);
+        engine.keepTabsOpen(tabs);
         break;
       case "pin":
         if (tabs.length === 1) {
           lastSelectedKey = null;
-          pinPendingTab(tabs[0]);
+          engine.pinPendingTab(tabs[0]);
         }
         break;
       case "exclude-tab":
         lastSelectedKey = null;
-        excludeTabs(tabs);
+        engine.setTabsExcluded(tabs, true, { showFeedback: true });
         break;
       case "exclude-url":
         if (tabs.length === 1) {
-          const res = store.toggleExcludedUrl(getTabUrlForExclusion(tabs[0]), "add");
+          const res = store.toggleExcludedUrl(engine.getTabUrlForExclusion(tabs[0]), "add");
           if (res.changed) {
-            toast("zen-tab-archive-toast-url-excluded", { timeout: 3000 });
+            engine.toast("zen-tab-archive-toast-url-excluded", { timeout: 3000 });
           }
         }
         break;
       case "exclude-domain":
         if (tabs.length === 1) {
-          const res = store.toggleExcludedDomain(getTabUrlForExclusion(tabs[0]), "add");
+          const res = store.toggleExcludedDomain(engine.getTabUrlForExclusion(tabs[0]), "add");
           if (res.changed && res.domain) {
-            toast("zen-tab-archive-toast-domain-excluded", {
+            engine.toast("zen-tab-archive-toast-domain-excluded", {
               l10nArgs: { domain: res.domain },
               timeout: 3000,
             });
@@ -508,7 +487,7 @@ export function createPendingReviewPanel(deps) {
   });
 
   const markVisiblePendingSeen = () => {
-    const seenPendingTabs = getSeenPendingTabs();
+    const seenPendingTabs = engine.getSeenPendingTabs();
     let changed = false;
     for (const desc of visibleDescriptors()) {
       if (desc?.tab && !seenPendingTabs.has(desc.tab)) {
@@ -517,13 +496,13 @@ export function createPendingReviewPanel(deps) {
       }
     }
     if (changed) {
-      syncPendingSeparatorButtons();
+      engine.syncPendingSeparatorButtons();
     }
   };
 
   const captureUnseenForPanel = () => {
-    const seenPendingTabs = getSeenPendingTabs();
-    for (const desc of getPendingDescriptors()) {
+    const seenPendingTabs = engine.getSeenPendingTabs();
+    for (const desc of engine.getPendingDescriptors()) {
       if (desc?.tab && !seenPendingTabs.has(desc.tab)) {
         panelUnseenTabs.add(desc.tab);
       }
@@ -574,7 +553,7 @@ export function createPendingReviewPanel(deps) {
     if (tabs.length) {
       selectedTabs.clear();
       lastSelectedKey = null;
-      keepTabsOpen(tabs, { showFeedback: true });
+      engine.keepTabsOpen(tabs, { showFeedback: true });
     }
   });
 
@@ -666,7 +645,7 @@ export function createPendingReviewPanel(deps) {
     const urlItem = rowMenu.querySelector('[data-action="exclude-url"]');
     const domainItem = rowMenu.querySelector('[data-action="exclude-domain"]');
     if (isSingle) {
-      const url = getTabUrlForExclusion(item.descriptors[0].tab);
+      const url = engine.getTabUrlForExclusion(item.descriptors[0].tab);
       const urlState = store.getUrlExclusionState(url);
       const domainState = store.getDomainExclusionState(url);
       if (urlItem) {
@@ -692,7 +671,7 @@ export function createPendingReviewPanel(deps) {
   }
 
   function renderPanel() {
-    const pendingDescriptors = getPendingDescriptors();
+    const pendingDescriptors = engine.getPendingDescriptors();
     if (!pendingDescriptors.length) {
       panel.hidePopup();
       return;
@@ -775,9 +754,9 @@ export function createPendingReviewPanel(deps) {
     delayAllBtn.disabled = !hasItems || archivingInProgress;
     archiveAllBtn.disabled = !hasItems || archivingInProgress;
 
-    const spaceList = getSpaces();
+    const spaceList = engine.spaces();
     const allSpaces = new Map(spaceList.map(space => [space.uuid, space]));
-    const activeWs = scopeWorkspaceId || getActiveWorkspaceId() || "";
+    const activeWs = scopeWorkspaceId || engine.getActiveWorkspaceId() || "";
     const spaceSections =
       scopeMode === "all"
         ? groupPendingBySpace(
@@ -854,9 +833,9 @@ export function createPendingReviewPanel(deps) {
 
       const subParts = [];
       subParts.push(
-        el("html:span", { class: "zen-tab-archive-pending-host", text: hostOf(lead.url) })
+        el("html:span", { class: "zen-tab-archive-pending-host", text: engine.hostOf(lead.url) })
       );
-      const idleAge = relativeAgeText(item.latestLastAccessed);
+      const idleAge = engine.relativeAgeText(item.latestLastAccessed);
       if (idleAge) {
         subParts.push(el("html:span", { class: "zen-tab-archive-pending-sep", text: "·" }));
         subParts.push(el("html:span", { class: "zen-tab-archive-pending-idle", text: idleAge }));
@@ -911,14 +890,14 @@ export function createPendingReviewPanel(deps) {
       const actions = [
         makeIconBtn("check", "zen-tab-archive-pending-row-keep-tooltip", () => {
           lastSelectedKey = null;
-          keepTabsOpen(tabs);
+          engine.keepTabsOpen(tabs);
         }),
       ];
       if (!isSplit) {
         actions.push(
           makeIconBtn("pin", "zen-tab-archive-pending-row-pin-tooltip", () => {
             lastSelectedKey = null;
-            pinPendingTab(lead.tab);
+            engine.pinPendingTab(lead.tab);
           })
         );
       }
@@ -968,7 +947,7 @@ export function createPendingReviewPanel(deps) {
           return;
         }
         panel.hidePopup();
-        selectTab(lead.tab);
+        engine.selectTab(lead.tab);
       });
       row.addEventListener("keydown", event => {
         if (event.target !== event.currentTarget) {
@@ -980,7 +959,7 @@ export function createPendingReviewPanel(deps) {
         } else if (event.key === "Enter" || event.key === " ") {
           event.preventDefault();
           panel.hidePopup();
-          selectTab(lead.tab);
+          engine.selectTab(lead.tab);
         }
       });
 
@@ -1109,7 +1088,7 @@ export function createPendingReviewPanel(deps) {
   }
 
   function findActiveSeparatorButton() {
-    const activeWs = getActiveWorkspaceId() || "";
+    const activeWs = engine.getActiveWorkspaceId() || "";
     if (activeWs) {
       const btn = document.querySelector(
         `.zen-workspace-pinned-tabs-section[zen-workspace-id="${cssEscape(activeWs)}"] .zen-tab-archive-pending-button:not([hidden])`
@@ -1122,7 +1101,7 @@ export function createPendingReviewPanel(deps) {
   }
 
   function findFallbackAnchor() {
-    const activeWs = getActiveWorkspaceId() || "";
+    const activeWs = engine.getActiveWorkspaceId() || "";
     const candidates = [
       activeWs
         ? document.querySelector(
@@ -1138,14 +1117,14 @@ export function createPendingReviewPanel(deps) {
   }
 
   function open(anchor, workspaceId, { preferAll = false } = {}) {
-    refreshPendingBucket({ notifyNew: false });
-    const pendingDescriptors = getPendingDescriptors();
+    engine.refreshPendingBucket({ notifyNew: false });
+    const pendingDescriptors = engine.getPendingDescriptors();
     if (!pendingDescriptors.length) {
       return;
     }
-    sortMode = normalizeSort(readSortPref());
-    hidePendingToast?.();
-    scopeWorkspaceId = workspaceId || getActiveWorkspaceId() || "";
+    sortMode = normalizeSort(engine.readSortPref());
+    engine.hidePendingToast?.();
+    scopeWorkspaceId = workspaceId || engine.getActiveWorkspaceId() || "";
     const countsBySpace = countPendingByWorkspace(pendingDescriptors);
     scopeMode =
       preferAll || !scopeWorkspaceId || !(countsBySpace.get(scopeWorkspaceId) > 0)
@@ -1178,9 +1157,11 @@ export function createPendingReviewPanel(deps) {
     },
     openFromToast() {
       const doOpen = () => {
-        const activeWs = getActiveWorkspaceId() || "";
+        const activeWs = engine.getActiveWorkspaceId() || "";
         const found = findActiveSeparatorButton();
-        const activeHasPending = getPendingDescriptors().some(d => d.workspaceId === activeWs);
+        const activeHasPending = engine
+          .getPendingDescriptors()
+          .some(d => d.workspaceId === activeWs);
         open(found?.btn ?? null, activeWs || found?.wsId || "", {
           preferAll: !activeHasPending,
         });
