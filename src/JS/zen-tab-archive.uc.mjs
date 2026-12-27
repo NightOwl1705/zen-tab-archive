@@ -20,11 +20,11 @@ const BASE_RES = import.meta.url.startsWith("chrome://sine/")
   : "chrome://userchrome/content/zen-tab-archive/";
 
 const { TabArchive } = ChromeUtils.importESModule(`${BASE_RES}TabArchive.sys.mjs`);
+const { setupWindowUrlbar } = ChromeUtils.importESModule(`${BASE_RES}UrlbarArchive.sys.mjs`);
 const { createPendingReviewPanel } = ChromeUtils.importESModule(
   `${BASE_RES}PendingReviewPanel.mjs`
 );
 const {
-  ARCHIVE_RESULT_SOURCE,
   MIN_ARCHIVE_AFTER_MS,
   MS,
   WORKSPACE_DURATION_PRESETS,
@@ -40,7 +40,6 @@ const {
   isUrlExcludedByDomain,
   isUrlExcludedByUrlList,
   parseDuration,
-  patchUrlbarShared,
   safeIconUrl,
   selectAutoArchiveCandidates,
 } = ChromeUtils.importESModule(`${BASE_RES}ArchiveLogic.mjs`);
@@ -3572,115 +3571,24 @@ function step(name, fn) {
 }
 
 async function setupUrlbarSearchMode() {
-  try {
-    const { UrlbarShared } = await import("chrome://browser/content/urlbar/UrlbarShared.mjs");
-    if (tornDown) {
-      return;
-    }
-    onCleanup(patchUrlbarShared(UrlbarShared, () => TabArchive.shouldSuggestInUrlbar()));
-    const urlbar = window.gURLBar;
-
-    const patchOneOffButton = () => {
-      const btn = document.getElementById("urlbar-engine-one-off-item-archived");
-      if (btn) {
-        document.l10n.setAttributes(btn, "zen-tab-archive-one-off");
-      }
-    };
-
-    const oneOffs = urlbar?.view?.oneOffSearchButtons;
-    if (typeof oneOffs?._rebuildEngineList === "function") {
-      const origRebuild = oneOffs._rebuildEngineList;
-      const wrappedRebuild = async function (...args) {
-        const res = await origRebuild.apply(this, args);
-        patchOneOffButton();
-        return res;
-      };
-      oneOffs._rebuildEngineList = wrappedRebuild;
-      onCleanup(() => {
-        if (oneOffs._rebuildEngineList === wrappedRebuild) {
-          oneOffs._rebuildEngineList = origRebuild;
-        }
-      });
-    }
-    oneOffs?.invalidateCache?.();
-    patchOneOffButton();
-
-    const view = urlbar?.view;
-    if (typeof view?.on_SelectedOneOffButtonChanged === "function") {
-      const origOneOffChanged = view.on_SelectedOneOffButtonChanged;
-      const wrappedOneOffChanged = function (...args) {
-        const res = origOneOffChanged.apply(this, args);
-        if (this.oneOffSearchButtons?.selectedButton?.source === ARCHIVE_RESULT_SOURCE) {
-          const action = this.selectedElement
-            ?.closest?.(".urlbarView-row")
-            ?.querySelector?.(".urlbarView-action");
-          if (action) {
-            document.l10n.setAttributes(action, "zen-tab-archive-urlbar-action-search");
-          }
-        }
-        return res;
-      };
-      view.on_SelectedOneOffButtonChanged = wrappedOneOffChanged;
-      onCleanup(() => {
-        if (view.on_SelectedOneOffButtonChanged === wrappedOneOffChanged) {
-          view.on_SelectedOneOffButtonChanged = origOneOffChanged;
-        }
-      });
-    }
-
-    const refreshUrlbarState = () => {
-      if (!TabArchive.shouldSuggestInUrlbar()) {
-        if (urlbar?.searchMode?.source === ARCHIVE_RESULT_SOURCE) {
-          urlbar.searchMode = null;
-        }
-        document.getElementById("urlbar-engine-one-off-item-archived")?.remove();
-      }
-      oneOffs?.invalidateCache?.();
-      patchOneOffButton();
-    };
-    urlbarRefreshHook = refreshUrlbarState;
-
-    const onSearchModeChanged = () => {
-      if (urlbar?.searchMode?.source !== ARCHIVE_RESULT_SOURCE) {
-        return;
-      }
-      // Overwrites the unset `messageIDs["archived"]` placeholder synchronously
-      // in the same turn as UrlbarInputBase._updateSearchModeUI.
-      if (urlbar.inputField) {
-        document.l10n.setAttributes(urlbar.inputField, "zen-tab-archive-urlbar-placeholder");
-      }
-      const switcherTitle = urlbar.querySelector?.(".searchmode-switcher-title");
-      if (switcherTitle) {
-        document.l10n.setAttributes(switcherTitle, "urlbar-search-mode-archived");
-      }
-    };
-    urlbar?.addEventListener("searchmodechanged", onSearchModeChanged);
-    onCleanup(() => {
-      if (urlbarRefreshHook === refreshUrlbarState) {
-        urlbarRefreshHook = null;
-      }
-      urlbar?.removeEventListener("searchmodechanged", onSearchModeChanged);
-      if (urlbar?.searchMode?.source === ARCHIVE_RESULT_SOURCE) {
-        urlbar.searchMode = null;
-      }
-      document.getElementById("urlbar-engine-one-off-item-archived")?.remove();
-      oneOffs?.invalidateCache?.();
-    });
-
-    const switcherPanelList = document.getElementById("searchmode-switcher-panel-list-urlbar");
-    if (switcherPanelList) {
-      const onSwitcherRebuild = () => {
-        const item = switcherPanelList.querySelector(".search-button-archived");
-        if (item) {
-          document.l10n.setAttributes(item, "urlbar-search-mode-archived");
-        }
-      };
-      switcherPanelList.addEventListener("rebuild", onSwitcherRebuild);
-      onCleanup(() => switcherPanelList.removeEventListener("rebuild", onSwitcherRebuild));
-    }
-  } catch (e) {
-    console.warn("Zen Tab Archive: could not register window URL bar search mode", e);
+  const handle = await setupWindowUrlbar({
+    window,
+    document,
+    store: TabArchive,
+    // Keep dynamic import in the window global so UrlbarShared resolves to this window's realm.
+    loadUrlbarShared: () => import("chrome://browser/content/urlbar/UrlbarShared.mjs"),
+    onCleanup,
+    isTornDown: () => tornDown,
+  });
+  if (!handle || tornDown) {
+    return;
   }
+  urlbarRefreshHook = handle.refresh;
+  onCleanup(() => {
+    if (urlbarRefreshHook === handle.refresh) {
+      urlbarRefreshHook = null;
+    }
+  });
 }
 
 async function init() {

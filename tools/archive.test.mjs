@@ -36,7 +36,6 @@ import {
   parseDuration,
   parseUrlExclusionList,
   parseUrlbarArchiveQuery,
-  patchUrlbarShared,
   pruneEntries,
   resolveDurationMs,
   resolveSpaceThresholdMs,
@@ -48,6 +47,7 @@ import {
   validWorkspaceSetting,
   validWorkspaceSettings,
 } from "../src/resources/zen-tab-archive/ArchiveLogic.mjs";
+import { patchUrlbarShared } from "../src/resources/zen-tab-archive/UrlbarArchive.sys.mjs";
 
 // --- Pure logic tests --------------------------------------------------------
 
