@@ -50,7 +50,7 @@ function setMenuChecked(item, checked) {
  * @returns {{
  *   isOpen: () => boolean,
  *   toggle: (anchor: Element|null, workspaceId: string) => void,
- *   openFromToast: () => void,
+ *   openFromToast: (toastEl?: Element|null) => void,
  *   refreshIfOpen: () => void,
  *   close: () => void,
  *   destroy: () => void,
@@ -1119,7 +1119,7 @@ export function createPendingReviewPanel({ document, window, store, engine }) {
     return candidates.find(isVisibleAnchor) || document.documentElement;
   }
 
-  function open(anchor, workspaceId, { preferAll = false } = {}) {
+  function open(anchor, workspaceId, { preferAll = false, screenAnchor = null } = {}) {
     engine.refreshPendingBucket({ notifyNew: false });
     const pendingDescriptors = engine.getPendingDescriptors();
     if (!pendingDescriptors.length) {
@@ -1138,8 +1138,21 @@ export function createPendingReviewPanel({ document, window, store, engine }) {
     renderPanel();
 
     currentAnchor?.removeAttribute("open");
-    currentAnchor = isVisibleAnchor(anchor) ? anchor : null;
+    currentAnchor = screenAnchor ? null : isVisibleAnchor(anchor) ? anchor : null;
     currentAnchor?.setAttribute("open", "true");
+
+    if (screenAnchor && typeof panel.openPopupAtScreenRect === "function") {
+      panel.openPopupAtScreenRect(
+        screenAnchor.position,
+        screenAnchor.x,
+        screenAnchor.y,
+        screenAnchor.width,
+        screenAnchor.height,
+        false,
+        false
+      );
+      return;
+    }
 
     const target = currentAnchor || findFallbackAnchor();
     panel.openPopup(target, "after_start", 0, 4, false, false);
@@ -1158,15 +1171,42 @@ export function createPendingReviewPanel({ document, window, store, engine }) {
       }
       open(anchor, workspaceId);
     },
-    openFromToast() {
+    openFromToast(toastEl = null) {
+      const toastNode =
+        toastEl ||
+        [...(document.getElementById("zen-toast-container")?.children ?? [])].find(
+          child =>
+            child._messageId === "zen-tab-archive-toast-pending" ||
+            child.querySelector?.("#zen-tab-archive-toast-pending-review")
+        ) ||
+        null;
+      let screenAnchor = null;
+      if (
+        isVisibleAnchor(toastNode) &&
+        typeof panel.openPopupAtScreenRect === "function" &&
+        Number.isFinite(window.mozInnerScreenX) &&
+        Number.isFinite(window.mozInnerScreenY)
+      ) {
+        const rect = toastNode.getBoundingClientRect();
+        const rightSide = document.documentElement?.getAttribute?.("zen-right-side") === "true";
+        const isRtl = window.getComputedStyle?.(document.documentElement)?.direction === "rtl";
+        screenAnchor = {
+          position: rightSide !== isRtl ? "after_start" : "after_end",
+          x: Math.round(window.mozInnerScreenX + rect.left),
+          y: Math.round(window.mozInnerScreenY + rect.top),
+          width: Math.round(rect.width),
+          height: Math.round(rect.height + 6),
+        };
+      }
       const doOpen = () => {
         const activeWs = engine.getActiveWorkspaceId() || "";
-        const found = findActiveSeparatorButton();
+        const found = screenAnchor ? null : findActiveSeparatorButton();
         const activeHasPending = engine
           .getPendingDescriptors()
           .some(d => d.workspaceId === activeWs);
         open(found?.btn ?? null, activeWs || found?.wsId || "", {
           preferAll: !activeHasPending,
+          screenAnchor,
         });
       };
       if (isPopupOpen(panel)) {

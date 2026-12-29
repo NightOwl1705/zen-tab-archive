@@ -265,7 +265,7 @@ export function createTabEngine(deps) {
         }
         action.disabled = true;
         try {
-          await spec.command();
+          await spec.command(event);
           if (action.isConnected && !spec.keepToastOpen) {
             manager.hideToast?.(messageId);
           }
@@ -590,10 +590,17 @@ export function createTabEngine(deps) {
     }
     const nextExcluded =
       typeof excluded === "boolean" ? excluded : !targets.every(isTabManuallyExcluded);
+    const syncUpdates = [];
     for (const tab of targets) {
       setTabManuallyExcluded(tab, nextExcluded);
       notifiedPendingTabs.delete(tab);
       seenPendingTabs.delete(tab);
+      if (tab.id) {
+        syncUpdates.push({ syncId: tab.id, excluded: nextExcluded, clearPending: true });
+      }
+    }
+    if (syncUpdates.length) {
+      store.propagateSyncedTabState?.(window, syncUpdates);
     }
     refreshPendingBucket({ notifyNew: false });
     if (showFeedback) {
@@ -613,10 +620,17 @@ export function createTabEngine(deps) {
       return 0;
     }
     const until = Date.now() + durationMs;
+    const syncUpdates = [];
     for (const tab of targets) {
       setTabSnoozedUntil(tab, until);
       notifiedPendingTabs.delete(tab);
       seenPendingTabs.delete(tab);
+      if (tab.id) {
+        syncUpdates.push({ syncId: tab.id, snoozedUntil: until, clearPending: true });
+      }
+    }
+    if (syncUpdates.length) {
+      store.propagateSyncedTabState?.(window, syncUpdates);
     }
     refreshPendingBucket({ notifyNew: false });
     if (showFeedback) {
@@ -634,13 +648,21 @@ export function createTabEngine(deps) {
       return 0;
     }
     const now = Date.now();
+    const syncUpdates = [];
     for (const tab of targets) {
       const wsId = tab.getAttribute("zen-workspace-id") || getActiveWorkspaceId();
       const threshold = store.getEffectiveThresholdMs(wsId) ?? store.getThresholdMs();
+      const snoozedUntil = now + threshold;
       fallbackAccessTime.set(tab, now);
-      setTabSnoozedUntil(tab, now + threshold);
+      setTabSnoozedUntil(tab, snoozedUntil);
       notifiedPendingTabs.delete(tab);
       seenPendingTabs.delete(tab);
+      if (tab.id) {
+        syncUpdates.push({ syncId: tab.id, lastAccessed: now, snoozedUntil, clearPending: true });
+      }
+    }
+    if (syncUpdates.length) {
+      store.propagateSyncedTabState?.(window, syncUpdates);
     }
     refreshPendingBucket({ notifyNew: false });
     if (showFeedback) {
@@ -697,7 +719,7 @@ export function createTabEngine(deps) {
     schedulePendingBucketRefresh(50);
   }
 
-  function getTabUrlForExclusion(tab) {
+  function getLocalTabUrl(tab) {
     const spec = tab?.linkedBrowser?.currentURI?.spec || "";
     if (spec && spec !== "about:blank") {
       return spec;
@@ -712,6 +734,53 @@ export function createTabEngine(deps) {
     } catch {
       return spec;
     }
+  }
+
+  function findSyncedOwnerForLocalTab(tab) {
+    if (!tab?.id || tab._zenContentsVisible) {
+      return null;
+    }
+    return store.findSyncedOwner?.(window, tab.id, { pinned: !!tab.pinned }) ?? null;
+  }
+
+  function isSyncedLocalWindow() {
+    return (
+      !isPrivate &&
+      !window.closed &&
+      !window._zenClosingWindow &&
+      !window.gZenWorkspaces?.privateWindowOrDisabled &&
+      !document.documentElement?.hasAttribute?.("zen-unsynced-window")
+    );
+  }
+
+  function findSyncedOwner(syncId) {
+    if (!syncId || !isSyncedLocalWindow()) {
+      return null;
+    }
+    const ownerTab = allWindowTabs().find(
+      tab => tab?.id === syncId && tab._zenContentsVisible === true && canManualArchive(tab)
+    );
+    if (!ownerTab) {
+      return null;
+    }
+    return {
+      tab: ownerTab,
+      gBrowser,
+      getUrl: () => getLocalTabUrl(ownerTab),
+      flush: () =>
+        flusher && ownerTab.linkedBrowser
+          ? flusher.flush(ownerTab.linkedBrowser).catch(() => {})
+          : Promise.resolve(),
+      buildEntry: opts => entryFromTab(ownerTab, opts),
+    };
+  }
+
+  function getTabUrlForExclusion(tab) {
+    const ownerUrl = findSyncedOwnerForLocalTab(tab)?.getUrl?.();
+    if (ownerUrl && ownerUrl !== "about:blank") {
+      return ownerUrl;
+    }
+    return getLocalTabUrl(tab);
   }
 
   function syncUrlDomainExclusionItems(url, urlItem, domainItem) {
@@ -767,39 +836,158 @@ export function createTabEngine(deps) {
     return false;
   }
 
-  function getProtectedSyncIds({ skipAudible = true } = {}) {
-    if (document.documentElement?.hasAttribute?.("zen-unsynced-window")) {
-      return [];
+  function isUnpinnedSyncedWindow() {
+    if (!isSyncedLocalWindow()) {
+      return false;
     }
-    const ids = new Set();
-    const mark = tab => {
+    if (typeof store.isUnpinnedWindowSyncEnabled === "function") {
+      return store.isUnpinnedWindowSyncEnabled();
+    }
+    try {
+      return (
+        (Services?.prefs?.getBoolPref?.("zen.window-sync.enabled", true) ?? true) &&
+        !(Services?.prefs?.getBoolPref?.("zen.window-sync.sync-only-pinned-tabs", false) ?? false)
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  function getSyncedTabStates({ skipAudible = true } = {}) {
+    if (!isUnpinnedSyncedWindow()) {
+      return null;
+    }
+    const now = Date.now();
+    const protectedIds = new Set();
+    const lastAccessedBySyncId = [];
+    const snoozedUntilBySyncId = [];
+    const ownedSyncIds = [];
+    const ownerUrlBySyncId = [];
+    const markProtected = tab => {
       if (tab?.id) {
-        ids.add(tab.id);
+        protectedIds.add(tab.id);
       }
     };
-    mark(gBrowser?.selectedTab);
+    markProtected(gBrowser?.selectedTab);
     for (const tab of gBrowser?.selectedTabs ?? []) {
-      mark(tab);
+      markProtected(tab);
+    }
+    for (const browser of gBrowser?.selectedBrowsers ?? []) {
+      markProtected(gBrowser.getTabForBrowser?.(browser));
     }
     for (const tab of allWindowTabs()) {
       if (!tab?.id) {
         continue;
       }
-      if (hasActiveWebRTC(tab)) {
-        ids.add(tab.id);
-        continue;
-      }
       if (
+        tab.undiscardable ||
+        tab.linkedBrowser?.zenModeActive ||
+        hasActiveWebRTC(tab) ||
+        isTabManuallyExcluded(tab)
+      ) {
+        protectedIds.add(tab.id);
+      } else if (
         skipAudible &&
         (tab.soundPlaying ||
           tab.hasAttribute("soundplaying") ||
           tab.pictureinpicture ||
           tab.hasAttribute("pictureinpicture"))
       ) {
-        ids.add(tab.id);
+        protectedIds.add(tab.id);
+      }
+      if (!tab.pinned) {
+        const lastAccessed = getEffectiveLastAccessed(tab, now);
+        if (lastAccessed > 0) {
+          lastAccessedBySyncId.push([tab.id, lastAccessed]);
+        }
+        const snoozedUntil = getTabSnoozedUntil(tab);
+        if (snoozedUntil > 0) {
+          snoozedUntilBySyncId.push([tab.id, snoozedUntil]);
+        }
+        if (tab._zenContentsVisible === true && canManualArchive(tab)) {
+          ownedSyncIds.push(tab.id);
+          const spec = tab.linkedBrowser?.currentURI?.spec || "";
+          const quickUrl =
+            spec && spec !== "about:blank"
+              ? spec
+              : SessionStore.getLazyTabValue?.(tab, "url") || "";
+          if (quickUrl && quickUrl !== "about:blank") {
+            ownerUrlBySyncId.push([tab.id, quickUrl]);
+          }
+        }
       }
     }
-    return [...ids];
+    return {
+      protectedSyncIds: [...protectedIds],
+      lastAccessedBySyncId,
+      snoozedUntilBySyncId,
+      ownedSyncIds,
+      ownerUrlBySyncId,
+    };
+  }
+
+  function getProtectedSyncIds({ skipAudible = true } = {}) {
+    return getSyncedTabStates({ skipAudible })?.protectedSyncIds ?? [];
+  }
+
+  function applySyncedTabState(updates) {
+    if (!Array.isArray(updates) || !updates.length || !isUnpinnedSyncedWindow()) {
+      return;
+    }
+    const bySyncId = new Map();
+    for (const tab of allWindowTabs()) {
+      if (tab?.id) {
+        bySyncId.set(tab.id, tab);
+      }
+    }
+    let changed = false;
+    for (const update of updates) {
+      const tab = update?.syncId ? bySyncId.get(update.syncId) : null;
+      if (!tab) {
+        continue;
+      }
+      if (typeof update.excluded === "boolean") {
+        setTabManuallyExcluded(tab, update.excluded);
+        changed = true;
+      }
+      if (typeof update.snoozedUntil === "number") {
+        if (update.snoozedUntil === 0) {
+          const localSnoozed = getTabSnoozedUntil(tab);
+          if (localSnoozed > 0) {
+            if (Number.isFinite(update.lastAccessed) && update.lastAccessed > 0) {
+              const wsId = tab.getAttribute("zen-workspace-id") || getActiveWorkspaceId();
+              const threshold = store.getEffectiveThresholdMs(wsId);
+              if (threshold === null || localSnoozed <= update.lastAccessed + threshold) {
+                setTabSnoozedUntil(tab, 0);
+                changed = true;
+              }
+            } else {
+              setTabSnoozedUntil(tab, 0);
+              changed = true;
+            }
+          }
+        } else {
+          const next = Math.max(getTabSnoozedUntil(tab), update.snoozedUntil);
+          setTabSnoozedUntil(tab, next);
+          changed = true;
+        }
+      }
+      if (Number.isFinite(update.lastAccessed) && update.lastAccessed > 0) {
+        const prev = fallbackAccessTime.get(tab) || 0;
+        if (update.lastAccessed > prev) {
+          fallbackAccessTime.set(tab, update.lastAccessed);
+          changed = true;
+        }
+      }
+      if (update.clearPending) {
+        notifiedPendingTabs.delete(tab);
+        seenPendingTabs.delete(tab);
+        changed = true;
+      }
+    }
+    if (changed && store.shouldAskBeforeArchive()) {
+      schedulePendingBucketRefresh();
+    }
   }
 
   function isAutoArchivableTabState(tab, skipAudible = true, protectedSyncIds = null) {
@@ -839,7 +1027,13 @@ export function createTabEngine(deps) {
   function describeTab(
     tab,
     now,
-    { thresholdMs = 0, getThresholdMs = null, skipAudible = true, protectedSyncIds = null } = {}
+    {
+      thresholdMs = 0,
+      getThresholdMs = null,
+      skipAudible = true,
+      protectedSyncIds = null,
+      syncedTabState = null,
+    } = {}
   ) {
     const isConnected = !!tab?.isConnected && tab.ownerDocument === document;
     const closing = !!tab?.closing;
@@ -854,14 +1048,21 @@ export function createTabEngine(deps) {
     const undiscardable = !!tab?.undiscardable;
     const zenModeActive = !!tab?.linkedBrowser?.zenModeActive;
     const excluded = isTabManuallyExcluded(tab);
-    const snoozedUntil = getTabSnoozedUntil(tab);
+    const effectiveProtectedIds = protectedSyncIds || syncedTabState?.protectedSyncIds || null;
+    const syncedSnoozedUntil = tab?.id ? syncedTabState?.snoozedUntilBySyncId?.get(tab.id) || 0 : 0;
+    const snoozedUntil = Math.max(getTabSnoozedUntil(tab), syncedSnoozedUntil);
     const soundPlaying = !!(tab?.soundPlaying || tab?.hasAttribute("soundplaying"));
     const pictureInPicture = !!(tab?.pictureinpicture || tab?.hasAttribute("pictureinpicture"));
     const workspaceId = tab?.getAttribute?.("zen-workspace-id") || getActiveWorkspaceId();
     const lockedSpace = isSpaceLocked(workspaceId);
     const activeWebRTC = hasActiveWebRTC(tab);
-    const protectedSyncTab = !!(protectedSyncIds && tab?.id && protectedSyncIds.has(tab.id));
-    const lastAccessed = getEffectiveLastAccessed(tab, now);
+    const protectedSyncTab = !!(
+      effectiveProtectedIds &&
+      tab?.id &&
+      effectiveProtectedIds.has(tab.id)
+    );
+    const syncedLastAccessed = tab?.id ? syncedTabState?.lastAccessedBySyncId?.get(tab.id) || 0 : 0;
+    const lastAccessed = Math.max(getEffectiveLastAccessed(tab, now), syncedLastAccessed);
     const splitGroupId = getSplitGroupId(tab);
 
     const effectiveThreshold =
@@ -893,17 +1094,18 @@ export function createTabEngine(deps) {
       (effectiveThreshold > 0 && now - lastAccessed < effectiveThreshold);
 
     let url = tab.linkedBrowser?.currentURI?.spec || "";
-    if (!cheaplyExcluded && (!url || url === "about:blank")) {
-      try {
-        const lazyUrl = SessionStore.getLazyTabValue?.(tab, "url");
-        if (lazyUrl && lazyUrl !== "about:blank") {
-          url = lazyUrl;
-        } else {
-          const state = JSON.parse(SessionStore.getTabState(tab));
-          url = tabUrl(tab, state);
+    if (!cheaplyExcluded) {
+      if (!tab._zenContentsVisible && tab?.id) {
+        const ownerUrl =
+          syncedTabState?.ownerUrlBySyncId?.get(tab.id) ||
+          findSyncedOwnerForLocalTab(tab)?.getUrl?.() ||
+          "";
+        if (ownerUrl && ownerUrl !== "about:blank") {
+          url = ownerUrl;
         }
-      } catch {
-        url = tab.linkedBrowser?.currentURI?.spec || "";
+      }
+      if (!url || url === "about:blank") {
+        url = getLocalTabUrl(tab);
       }
     }
 
@@ -1081,25 +1283,73 @@ export function createTabEngine(deps) {
       .map(({ tab }) => tab);
   }
 
+  function resolveLiveSyncedOwner(tab, cachedOwner = null) {
+    if (!tab || tab._zenContentsVisible) {
+      return null;
+    }
+    if (
+      cachedOwner?.tab?._zenContentsVisible === true &&
+      cachedOwner.tab.isConnected &&
+      !cachedOwner.tab.closing &&
+      !cachedOwner.tab.ownerGlobal?.closed &&
+      !cachedOwner.tab.ownerGlobal?._zenClosingWindow
+    ) {
+      return cachedOwner;
+    }
+    return findSyncedOwnerForLocalTab(tab);
+  }
+
   async function archiveReservedTabs(
     tabs,
     { reason, showToast, skipAudible, excludedDomains = [], excludedUrls = [], protectedSyncIds = null }
   ) {
+    const ownerByTab = new Map();
+    for (const tab of tabs) {
+      const owner = findSyncedOwnerForLocalTab(tab);
+      if (owner) {
+        ownerByTab.set(tab, owner);
+      }
+    }
+
     const closing = tabs.filter(tab => !tab.hasAttribute("zen-essential"));
-    if (reason === "manual" && closing.length && (await gBrowser.runBeforeUnloadForTabs(closing))) {
-      return [];
+    if (reason === "manual" && closing.length) {
+      const beforeUnloadByBrowser = new Map();
+      for (const tab of closing) {
+        const owner = resolveLiveSyncedOwner(tab, ownerByTab.get(tab));
+        const targetBrowser = owner?.gBrowser ?? gBrowser;
+        const targetTab = owner?.gBrowser ? owner.tab : tab;
+        if (!beforeUnloadByBrowser.has(targetBrowser)) {
+          beforeUnloadByBrowser.set(targetBrowser, []);
+        }
+        beforeUnloadByBrowser.get(targetBrowser).push(targetTab);
+      }
+      for (const [targetBrowser, targetTabs] of beforeUnloadByBrowser) {
+        if (
+          typeof targetBrowser?.runBeforeUnloadForTabs === "function" &&
+          (await targetBrowser.runBeforeUnloadForTabs(targetTabs))
+        ) {
+          return [];
+        }
+      }
     }
 
     const selected = gBrowser.selectedTab;
     const now = Date.now();
+    const resolvedOwnerByTab = new Map();
     let entries;
 
     try {
-      if (flusher) {
-        await Promise.all(
-          tabs.filter(canManualArchive).map(tab => flusher.flush(tab.linkedBrowser).catch(() => {}))
-        );
-      }
+      await Promise.all(
+        tabs.filter(canManualArchive).map(tab => {
+          const owner = resolveLiveSyncedOwner(tab, ownerByTab.get(tab));
+          if (owner) {
+            return owner.flush();
+          }
+          return flusher && tab.linkedBrowser
+            ? flusher.flush(tab.linkedBrowser).catch(() => {})
+            : Promise.resolve();
+        })
+      );
       tabs =
         reason === "auto"
           ? filterValidAutoSplitGroups(tabs, skipAudible, {
@@ -1118,7 +1368,23 @@ export function createTabEngine(deps) {
       const failedGroups = new Set();
       for (const tab of tabs) {
         try {
-          built.push(entryFromTab(tab, { reason, now }));
+          const owner = resolveLiveSyncedOwner(tab, ownerByTab.get(tab));
+          let entry;
+          if (owner) {
+            resolvedOwnerByTab.set(tab, owner);
+            entry = owner.buildEntry({ reason, now });
+            if (entry.copy) {
+              entry.workspaceId = getActiveWorkspaceId();
+            }
+            const localLastAccessed =
+              Number.isFinite(tab.lastAccessed) && tab.lastAccessed > 0 ? tab.lastAccessed : 0;
+            if (localLastAccessed > entry.lastAccessed) {
+              entry.lastAccessed = localLastAccessed;
+            }
+          } else {
+            entry = entryFromTab(tab, { reason, now });
+          }
+          built.push(entry);
           keptTabs.push(tab);
         } catch (e) {
           console.warn("Zen Tab Archive: skipped unrestorable tab", e);
@@ -1194,19 +1460,59 @@ export function createTabEngine(deps) {
 
     const toClose = finalTabs.filter((tab, index) => !finalEntries[index].copy && canCloseNow(tab));
     if (toClose.length) {
+      const remoteCloseByBrowser = new Map();
+      const localOwnedTabs = [];
       for (const tab of toClose) {
         if (protectedSyncIds && tab.id) {
           protectedSyncIds.add(tab.id);
         }
         notifiedPendingTabs.delete(tab);
         seenPendingTabs.delete(tab);
+        const owner = resolveLiveSyncedOwner(tab, resolvedOwnerByTab.get(tab));
+        if (owner?.gBrowser && owner.gBrowser !== gBrowser) {
+          let batch = remoteCloseByBrowser.get(owner.gBrowser);
+          if (!batch) {
+            batch = { ownerTabs: [], localShells: [] };
+            remoteCloseByBrowser.set(owner.gBrowser, batch);
+          }
+          batch.ownerTabs.push(owner.tab);
+          batch.localShells.push(tab);
+        } else {
+          localOwnedTabs.push(tab);
+        }
       }
-      gBrowser.removeTabs(toClose, {
+      const closeOpts = {
         animate: reason === "manual",
         skipPermitUnload: true,
         skipSessionStore: true,
         closeWindowWithLastTab: false,
-      });
+      };
+      let closedRemoteBatch = false;
+      for (const [ownerBrowser, { ownerTabs, localShells }] of remoteCloseByBrowser) {
+        if (closedRemoteBatch) {
+          // Drain ZenWindowSync.#eventHandlingContext.window between distinct windows
+          // so TabClose events from the next window are not dropped as re-entrant.
+          await new Promise(resolve => scheduleTimeout(resolve, 0));
+        }
+        const liveOwnerTabs = ownerTabs.filter(t => t?.isConnected && !t.closing);
+        if (liveOwnerTabs.length) {
+          ownerBrowser.removeTabs(liveOwnerTabs, closeOpts);
+          closedRemoteBatch = true;
+        }
+        // Synchronously close local shells with closeWindowWithLastTab: false before
+        // ZenWindowSync's async on_TabClose runs (which omits closeWindowWithLastTab: false).
+        const liveLocalShells = localShells.filter(t => t?.isConnected && !t.closing);
+        if (liveLocalShells.length) {
+          gBrowser.removeTabs(liveLocalShells, closeOpts);
+        }
+      }
+      const liveLocalOwned = localOwnedTabs.filter(t => t?.isConnected && !t.closing);
+      if (liveLocalOwned.length) {
+        if (closedRemoteBatch) {
+          await new Promise(resolve => scheduleTimeout(resolve, 0));
+        }
+        gBrowser.removeTabs(liveLocalOwned, closeOpts);
+      }
     }
 
     schedulePendingBucketRefresh();
@@ -1294,6 +1600,8 @@ export function createTabEngine(deps) {
     const skipAudible = store.shouldSkipAudible();
     const excludedDomains = store.getExcludedDomains();
     const excludedUrls = store.getExcludedUrls();
+    const syncedTabState = store.getSyncedTabState?.(window, { skipAudible }) ?? null;
+    const protectedSyncIds = syncedTabState?.protectedSyncIds ?? null;
     const now = Date.now();
     const spaceTabs = allWindowTabs().filter(tab => {
       const wsId = tab.getAttribute("zen-workspace-id") || getActiveWorkspaceId();
@@ -1303,6 +1611,7 @@ export function createTabEngine(deps) {
       rejectBlank: true,
       excludedDomains,
       excludedUrls,
+      protectedSyncIds,
       now,
     });
     if (!eligible.length) {
@@ -1315,6 +1624,7 @@ export function createTabEngine(deps) {
       skipAudible,
       excludedDomains,
       excludedUrls,
+      protectedSyncIds,
     });
   }
 
@@ -1585,9 +1895,23 @@ export function createTabEngine(deps) {
     excludedDomains = store.getExcludedDomains(),
     excludedUrls = store.getExcludedUrls(),
     protectedSyncIds = null,
+    syncedTabState = undefined,
   } = {}) {
+    const resolvedSyncedState =
+      syncedTabState !== undefined
+        ? syncedTabState
+        : protectedSyncIds
+          ? null
+          : store.getSyncedTabState?.(window, { skipAudible }) ?? null;
+    const effectiveProtected = protectedSyncIds || resolvedSyncedState?.protectedSyncIds || null;
     const descriptors = allWindowTabs().map(tab =>
-      describeTab(tab, now, { thresholdMs, getThresholdMs, skipAudible, protectedSyncIds })
+      describeTab(tab, now, {
+        thresholdMs,
+        getThresholdMs,
+        skipAudible,
+        protectedSyncIds: effectiveProtected,
+        syncedTabState: resolvedSyncedState,
+      })
     );
     return selectAutoArchiveCandidates(descriptors, {
       now,
@@ -1756,8 +2080,9 @@ export function createTabEngine(deps) {
       button: {
         id: "zen-tab-archive-toast-pending-review",
         labelId: "zen-tab-archive-toast-review",
-        command: () => {
-          pendingPanelController?.openFromToast();
+        command: event => {
+          const toastEl = event?.currentTarget?.closest?.(".zen-toast") || null;
+          pendingPanelController?.openFromToast(toastEl);
         },
       },
       extraButtons: [
@@ -1849,6 +2174,37 @@ export function createTabEngine(deps) {
     }, delayMs);
   }
 
+  function deferCandidatesOwnedByOtherWindow(candidates, ownedByOtherSyncIds) {
+    if (!ownedByOtherSyncIds?.size || !candidates.length) {
+      return candidates;
+    }
+    const groupsWithLocalOwner = new Set();
+    const groupsWithRemoteOwner = new Set();
+    for (const desc of candidates) {
+      if (desc.splitGroupId === null) {
+        continue;
+      }
+      if (desc.tab?._zenContentsVisible) {
+        groupsWithLocalOwner.add(desc.splitGroupId);
+      } else if (desc.tab?.id && ownedByOtherSyncIds.has(desc.tab.id)) {
+        groupsWithRemoteOwner.add(desc.splitGroupId);
+      }
+    }
+    return candidates.filter(desc => {
+      if (desc.splitGroupId !== null) {
+        return !(
+          groupsWithRemoteOwner.has(desc.splitGroupId) &&
+          !groupsWithLocalOwner.has(desc.splitGroupId)
+        );
+      }
+      return !(
+        !desc.tab?._zenContentsVisible &&
+        desc.tab?.id &&
+        ownedByOtherSyncIds.has(desc.tab.id)
+      );
+    });
+  }
+
   async function scanAndArchive({
     thresholdMs,
     getThresholdMs,
@@ -1856,9 +2212,16 @@ export function createTabEngine(deps) {
     excludedDomains = [],
     excludedUrls = [],
     protectedSyncIds = null,
+    syncedTabState = undefined,
     showToast,
     askBeforeArchive = false,
   }) {
+    const resolvedSyncedState =
+      syncedTabState !== undefined
+        ? syncedTabState
+        : protectedSyncIds
+          ? null
+          : store.getSyncedTabState?.(window, { skipAudible }) ?? null;
     const candidates = computePendingCandidates({
       now: Date.now(),
       thresholdMs,
@@ -1867,6 +2230,7 @@ export function createTabEngine(deps) {
       excludedDomains,
       excludedUrls,
       protectedSyncIds,
+      syncedTabState: resolvedSyncedState,
     });
     if (askBeforeArchive) {
       refreshPendingBucket({ notifyNew: showToast, candidates });
@@ -1875,11 +2239,15 @@ export function createTabEngine(deps) {
     if (!store.shouldAskBeforeArchive() && pendingDescriptors.length) {
       clearPendingBucketUI();
     }
-    if (!candidates.length) {
+    const ownedCandidates = deferCandidatesOwnedByOtherWindow(
+      candidates,
+      resolvedSyncedState?.ownedByOtherSyncIds
+    );
+    if (!ownedCandidates.length) {
       return [];
     }
     const archived = await archiveTabs(
-      candidates.map(desc => desc.tab),
+      ownedCandidates.map(desc => desc.tab),
       { reason: "auto", showToast, skipAudible, excludedDomains, excludedUrls, protectedSyncIds }
     );
     if (store.shouldAskBeforeArchive()) {
@@ -1893,13 +2261,16 @@ export function createTabEngine(deps) {
     const skipAudible = store.shouldSkipAudible();
     const excludedDomains = store.getExcludedDomains();
     const excludedUrls = store.getExcludedUrls();
+    const syncedTabState = store.getSyncedTabState?.(window, { skipAudible }) ?? null;
     const getThresholdMs = desc => store.getEffectiveThresholdMs(desc.workspaceId);
-    const targetDesc = describeTab(tab, now, { skipAudible });
+    const targetDesc = describeTab(tab, now, { skipAudible, syncedTabState });
     let peers = [targetDesc];
     if (targetDesc.splitGroupId !== null) {
       peers = allWindowTabs()
         .filter(other => other === tab || getSplitGroupId(other) === targetDesc.splitGroupId)
-        .map(other => (other === tab ? targetDesc : describeTab(other, now, { skipAudible })));
+        .map(other =>
+          other === tab ? targetDesc : describeTab(other, now, { skipAudible, syncedTabState })
+        );
     }
     return computeAutoArchiveRemainingMs(targetDesc, peers, {
       now,
@@ -1916,16 +2287,28 @@ export function createTabEngine(deps) {
     }
     const now = Date.now();
     fallbackAccessTime.set(tab, now);
+    let clearedSnooze = false;
     const snoozed = getTabSnoozedUntil(tab);
     if (snoozed > 0) {
       const wsId = tab.getAttribute("zen-workspace-id") || getActiveWorkspaceId();
       const threshold = store.getEffectiveThresholdMs(wsId);
       if (threshold === null || snoozed <= now + threshold) {
         setTabSnoozedUntil(tab, 0);
+        clearedSnooze = true;
       }
     }
     notifiedPendingTabs.delete(tab);
     seenPendingTabs.delete(tab);
+    if (tab.id && !tab.pinned) {
+      store.propagateSyncedTabState?.(window, [
+        {
+          syncId: tab.id,
+          lastAccessed: now,
+          ...(clearedSnooze ? { snoozedUntil: 0 } : {}),
+          clearPending: true,
+        },
+      ]);
+    }
     if (store.shouldAskBeforeArchive()) {
       schedulePendingBucketRefresh();
     }
@@ -1997,7 +2380,11 @@ export function createTabEngine(deps) {
     getTabAutoArchiveRemainingMs,
     isSpaceLocked,
     hasActiveWebRTC,
+    isUnpinnedSyncedWindow,
+    getSyncedTabStates,
     getProtectedSyncIds,
+    applySyncedTabState,
+    findSyncedOwner,
     keepTabsOpen,
     snoozeTabs,
     promptCustomDelay,

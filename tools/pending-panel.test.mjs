@@ -200,6 +200,12 @@ function createMockDOM() {
     }
     openPopup(anchor) {
       this._openedAnchor = anchor;
+      this._openedScreenRect = null;
+      this.state = "open";
+    }
+    openPopupAtScreenRect(position, x, y, width, height) {
+      this._openedAnchor = null;
+      this._openedScreenRect = { position, x, y, width, height };
       this.state = "open";
     }
     hidePopup() {
@@ -392,9 +398,10 @@ function createHarness({ descriptors, spaces, activeWorkspaceId = "ws-a", archiv
     hostOf: url => new URL(url).hostname,
     relativeAgeText: () => "12h ago",
   };
+  const mockWindow = {};
   controller = createPendingReviewPanel({
     document,
-    window: {},
+    window: mockWindow,
     store: {
       getUrlExclusionState: url => ({ url, exact: false, matched: false }),
       getDomainExclusionState: () => ({ domain: "example.com", exact: false, matched: false }),
@@ -406,6 +413,7 @@ function createHarness({ descriptors, spaces, activeWorkspaceId = "ws-a", archiv
 
   return {
     document,
+    window: mockWindow,
     controller,
     anchorA,
     anchorB,
@@ -607,4 +615,79 @@ test("PendingReviewPanel preserves selection if archive is canceled and restores
   assert.equal(archiveBtn.disabled, false);
   const rowsAfterCancel = h.document.querySelectorAll(".zen-tab-archive-pending-row");
   assert.equal(rowsAfterCancel[0].classList.contains("selected"), true);
+});
+
+test("PendingReviewPanel openFromToast anchors directly below the toast on both sidebar sides", () => {
+  const t1 = makeTab("t1", "Tab 1", "https://example.com/1", "ws-a");
+  const h = createHarness({
+    spaces: [{ uuid: "ws-a", name: "Work", icon: "" }],
+    descriptors: [
+      { id: "t1", tab: t1, workspaceId: "ws-a", url: t1.url, title: t1.label, lastAccessed: 1000, splitGroupId: null },
+    ],
+  });
+  h.window.mozInnerScreenX = 100;
+  h.window.mozInnerScreenY = 50;
+
+  const toastContainer = h.document.createElementNS("http://www.w3.org/1999/xhtml", "div");
+  toastContainer.setAttribute("id", "zen-toast-container");
+  const toastEl = h.document.createElementNS("http://www.w3.org/1999/xhtml", "div");
+  toastEl.classList.add("zen-toast");
+  toastEl._messageId = "zen-tab-archive-toast-pending";
+  toastEl._rect = { left: 820, top: 12, width: 320, height: 42 };
+  toastContainer.appendChild(toastEl);
+  h.document.documentElement.appendChild(toastContainer);
+
+  const panel = h.document.getElementById("zen-tab-archive-pending-panel");
+
+  // Default left sidebar -> toast sits on the right -> right-aligned ("after_end") below toast
+  h.controller.openFromToast(toastEl);
+  assert.deepEqual(panel._openedScreenRect, {
+    position: "after_end",
+    x: 920,
+    y: 62,
+    width: 320,
+    height: 48,
+  });
+
+  // Right sidebar -> toast sits on the left -> left-aligned ("after_start") below toast
+  h.controller.close();
+  h.document.documentElement.setAttribute("zen-right-side", "true");
+  h.controller.openFromToast();
+  assert.deepEqual(panel._openedScreenRect, {
+    position: "after_start",
+    x: 920,
+    y: 62,
+    width: 320,
+    height: 48,
+  });
+
+  // RTL layout flips XUL logical alignment to keep physical alignment with Zen's toast
+  h.controller.close();
+  h.window.getComputedStyle = () => ({ direction: "rtl" });
+  h.controller.openFromToast(toastEl);
+  assert.deepEqual(panel._openedScreenRect, {
+    position: "after_end",
+    x: 920,
+    y: 62,
+    width: 320,
+    height: 48,
+  });
+  h.controller.close();
+  h.document.documentElement.removeAttribute("zen-right-side");
+  h.controller.openFromToast(toastEl);
+  assert.deepEqual(panel._openedScreenRect, {
+    position: "after_start",
+    x: 920,
+    y: 62,
+    width: 320,
+    height: 48,
+  });
+  h.window.getComputedStyle = () => ({ direction: "ltr" });
+
+  // Fallback to window anchor when toast is already hidden/removed
+  h.controller.close();
+  toastEl.remove();
+  h.controller.openFromToast();
+  assert.equal(panel._openedScreenRect, null);
+  assert.equal(panel._openedAnchor, h.document.documentElement);
 });

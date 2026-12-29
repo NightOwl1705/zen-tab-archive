@@ -94,9 +94,9 @@ zen-tab-archive-menubar-empty =
     .label = No archived tabs
 
 zen-tab-archive-row-restore =
-    .tooltiptext = Restore tab
+    .title = Restore tab
 zen-tab-archive-row-remove =
-    .tooltiptext = Delete from archive
+    .title = Delete from archive
 
 zen-tab-archive-row-menu-restore-split =
     .label = Restore Split View ({ $tabCount } tabs)

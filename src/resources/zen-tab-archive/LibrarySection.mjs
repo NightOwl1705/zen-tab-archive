@@ -903,6 +903,10 @@ export function createLibraryController(deps) {
         const activeEngine = live().engine;
         const spaceIcon = space?.icon && !space.icon.includes("/") ? `${space.icon} ` : "";
         const sep = html`<span class="zen-tab-archive-sep">·</span>`;
+        const rowTooltip =
+          entry.title && entry.title !== entry.url
+            ? `${entry.title}\n${entry.url}`
+            : entry.url || entry.title || "";
         return html`
           <div
             class="zen-library-row zen-tab-archive-row"
@@ -910,7 +914,7 @@ export function createLibraryController(deps) {
             tabindex="0"
             role="button"
             aria-label=${entry.title || entry.url}
-            title=${entry.title || entry.url}
+            title=${rowTooltip}
             @click=${event =>
               this.#restore(entry, {
                 background:
@@ -1184,6 +1188,54 @@ export function createLibraryController(deps) {
     library.requestUpdate?.();
   }
 
+  let lastTabObserver = null;
+  let explicitHistoryCommand = false;
+  let preInitCommandListener = null;
+
+  function removePreInitCommandListener() {
+    if (!preInitCommandListener) {
+      return;
+    }
+    try {
+      window.removeEventListener?.("command", preInitCommandListener, { capture: true });
+    } catch {}
+    preInitCommandListener = null;
+  }
+
+  function ensureLastTabPrefObserver(library) {
+    if (lastTabObserver || isTornDown() || typeof Services?.prefs?.addObserver !== "function") {
+      return;
+    }
+    lastTabObserver = {
+      observe(_subject, topic, data) {
+        if (topic !== "nsPref:changed" || data !== "zen.library.last-tab" || isTornDown()) {
+          return;
+        }
+        const nextTab = Services.prefs.getStringPref("zen.library.last-tab", "");
+        if (nextTab === SECTION_ID) {
+          Services.prefs.setBoolPref(PREF + "library-active", true);
+        } else if (library.activeTab !== SECTION_ID) {
+          // Only clear when this window's own Library switched away; ignore
+          // constructor fallback writes from newly opened normal/private windows.
+          Services.prefs.clearUserPref(PREF + "library-active");
+        }
+      },
+    };
+    Services.prefs.addObserver("zen.library.last-tab", lastTabObserver);
+    onCleanup(
+      () => {
+        if (!lastTabObserver) {
+          return;
+        }
+        try {
+          Services.prefs.removeObserver("zen.library.last-tab", lastTabObserver);
+        } catch {}
+        lastTabObserver = null;
+      },
+      { onWindowClose: true }
+    );
+  }
+
   async function registerZenLibrarySection(library) {
     if (isTornDown() || !library?.zenLibrarySections) {
       return false;
@@ -1211,19 +1263,24 @@ export function createLibraryController(deps) {
     sections[SECTION_ID] ??= SectionClass;
     library.zenLibrarySections = sections;
 
+    removePreInitCommandListener();
     const lastTab = Services.prefs.getStringPref("zen.library.last-tab", "");
     const hidden = Services.prefs
       .getStringPref("zen.library.hidden-tabs", "")
       .split(",")
       .map(id => id.trim())
       .filter(Boolean);
+    const wasLibraryActive = Services.prefs.getBoolPref(PREF + "library-active", false);
     if (
+      !explicitHistoryCommand &&
       !hidden.includes(SECTION_ID) &&
-      (lastTab === SECTION_ID ||
-        (lastTab === "history" && Services.prefs.getBoolPref(PREF + "library-active", false)))
+      (lastTab === SECTION_ID || (wasLibraryActive && lastTab === "history"))
     ) {
       library.activeTab = SECTION_ID;
+    } else if (wasLibraryActive && lastTab && lastTab !== SECTION_ID) {
+      Services.prefs.clearUserPref(PREF + "library-active");
     }
+    ensureLastTabPrefObserver(library);
     library.requestUpdate();
     return true;
   }
@@ -1283,6 +1340,21 @@ export function createLibraryController(deps) {
       librarySectionClassPromise = null;
       removeZenLibrarySection();
     });
+
+    if (!window.customElements.get("zen-library")) {
+      preInitCommandListener = event => {
+        const id = event?.target?.id;
+        if (id === "Browser:ShowAllHistory" || id === "key_gotoHistory") {
+          explicitHistoryCommand = true;
+          try {
+            Services.prefs.clearUserPref(PREF + "library-active");
+          } catch {}
+          removePreInitCommandListener();
+        }
+      };
+      window.addEventListener?.("command", preInitCommandListener, { capture: true });
+      onCleanup(removePreInitCommandListener);
+    }
 
     await window.customElements.whenDefined("zen-library");
     if (isTornDown()) {

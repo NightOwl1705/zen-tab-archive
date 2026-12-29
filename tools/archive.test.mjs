@@ -2176,13 +2176,17 @@ test("TabArchive protects against invalid custom-retention/custom-archive-after,
     TabArchive.observe(null, "nsPref:changed", "zen.tab-archive.urlbar-suggestions");
     assert.equal(urlbarRefreshes, 1);
 
-    // Live unload unregisters L10n source and suppresses startupDone; re-register restores L10n
+    // Live unload unregisters L10n source and suppresses startupDone; ensureActive restores L10n
+    // immediately on re-enable before registerWindow runs.
     assert.equal(l10nSources.has("zen-tab-archive"), true);
     TabArchive.unregisterWindow(win, { deactivateIfEmpty: true });
     assert.equal(l10nSources.has("zen-tab-archive"), false);
     const startupBefore = timers[1].delay;
     TabArchive.startupDone();
     assert.equal(timers[1].delay, startupBefore);
+
+    TabArchive.ensureActive();
+    assert.equal(l10nSources.has("zen-tab-archive"), true);
 
     TabArchive.registerWindow(win, {
       onUrlbarSuggestionsChanged() {
@@ -2375,6 +2379,210 @@ test("TabArchive sanitizes poisoned UrlbarTokenizer [null] cache and coordinates
       await mockAutofillProvider.isActive({ isPrivate: false, searchString: "@ta" }),
       true
     );
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("TabArchive handles full synced multi-window vs sync-only-pinned-tabs and unsynced windows", async () => {
+  const h = await createStoreHarness({
+    "zen.tab-archive.ask-before-archive": true,
+    "zen.tab-archive.show-auto-toast": true,
+    "zen.window-sync.enabled": true,
+    "zen.window-sync.sync-only-pinned-tabs": false,
+  });
+  try {
+    const { TabArchive } = h;
+    const makeWin = ({ unsynced = false } = {}) => ({
+      closed: false,
+      document: {
+        documentElement: {
+          hasAttribute: attr => unsynced && attr === "zen-unsynced-window",
+        },
+      },
+    });
+    const win1 = makeWin();
+    const win2 = makeWin();
+    const winUnsynced = makeWin({ unsynced: true });
+
+    const appliedWin1 = [];
+    const appliedWin2 = [];
+    const appliedUnsynced = [];
+    const sweepCalls = [];
+
+    TabArchive.registerWindow(win1, {
+      getSyncedTabStates: () => ({
+        protectedSyncIds: ["sync-a"],
+        lastAccessedBySyncId: [
+          ["sync-b", 5000],
+          ["sync-c", 2000],
+        ],
+        snoozedUntilBySyncId: [["sync-c", 9000]],
+      }),
+      applySyncedTabState: updates => appliedWin1.push(updates),
+      async scanAndArchive({ syncedTabState, showToast }) {
+        sweepCalls.push({ win: "w1", syncedTabState, showToast });
+        return [];
+      },
+    });
+    TabArchive.registerWindow(win2, {
+      getSyncedTabStates: () => ({
+        protectedSyncIds: ["sync-d"],
+        lastAccessedBySyncId: [["sync-b", 3000]],
+        snoozedUntilBySyncId: [["sync-c", 7000]],
+      }),
+      applySyncedTabState: updates => appliedWin2.push(updates),
+      async scanAndArchive({ syncedTabState, showToast }) {
+        sweepCalls.push({ win: "w2", syncedTabState, showToast });
+        return [];
+      },
+    });
+    TabArchive.registerWindow(winUnsynced, {
+      getSyncedTabStates: () => ({
+        protectedSyncIds: ["sync-unsynced-only"],
+        lastAccessedBySyncId: [["sync-b", 99999]],
+        snoozedUntilBySyncId: [["sync-c", 99999]],
+      }),
+      applySyncedTabState: updates => appliedUnsynced.push(updates),
+      async scanAndArchive({ syncedTabState, showToast }) {
+        sweepCalls.push({ win: "unsynced", syncedTabState, showToast });
+        return [];
+      },
+    });
+
+    // 1. Full window sync: win2 receives win1's protection, max lastAccessed, and max snooze,
+    //    never polluted by winUnsynced; pending toast only shows on one synced window + unsynced.
+    const stateForWin2 = TabArchive.getSyncedTabState(win2);
+    assert.equal(stateForWin2.protectedSyncIds.has("sync-a"), true);
+    assert.equal(stateForWin2.protectedSyncIds.has("sync-unsynced-only"), false);
+    assert.equal(stateForWin2.lastAccessedBySyncId.get("sync-b"), 5000);
+    assert.equal(stateForWin2.snoozedUntilBySyncId.get("sync-c"), 9000);
+    assert.equal(TabArchive.getSyncedTabState(winUnsynced), null);
+
+    TabArchive.propagateSyncedTabState(win1, [{ syncId: "sync-b", excluded: true }]);
+    assert.equal(appliedWin1.length, 0);
+    assert.equal(appliedWin2.length, 1);
+    assert.equal(appliedUnsynced.length, 0);
+
+    TabArchive.startupDone();
+    await TabArchive.runAutoArchiveSweep({ force: false });
+    const w1Call = sweepCalls.find(c => c.win === "w1");
+    const w2Call = sweepCalls.find(c => c.win === "w2");
+    const uCall = sweepCalls.find(c => c.win === "unsynced");
+    assert.equal(Boolean(w1Call.showToast) !== Boolean(w2Call.showToast), true);
+    assert.equal(uCall.showToast, true);
+    assert.equal(uCall.syncedTabState, null);
+
+    // 2. Sync only pinned tabs: unpinned tabs are independent across all windows
+    h.prefs.set("zen.window-sync.sync-only-pinned-tabs", true);
+    assert.equal(TabArchive.isUnpinnedWindowSyncEnabled(), false);
+    assert.equal(TabArchive.getSyncedTabState(win2), null);
+    TabArchive.propagateSyncedTabState(win1, [{ syncId: "sync-b", snoozedUntil: 12345 }]);
+    assert.equal(appliedWin2.length, 1); // unchanged
+
+    sweepCalls.length = 0;
+    await TabArchive.runAutoArchiveSweep({ force: false });
+    assert.equal(sweepCalls.every(c => c.syncedTabState === null && c.showToast === true), true);
+
+    // 3. Window sync disabled: also independent
+    h.prefs.set("zen.window-sync.sync-only-pinned-tabs", false);
+    h.prefs.set("zen.window-sync.enabled", false);
+    assert.equal(TabArchive.isUnpinnedWindowSyncEnabled(), false);
+    assert.equal(TabArchive.getSyncedTabState(win2), null);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("TabArchive resolves _zenContentsVisible synced owners across full sync and sync-only-pinned-tabs", async () => {
+  const h = await createStoreHarness({
+    "zen.window-sync.enabled": true,
+    "zen.window-sync.sync-only-pinned-tabs": false,
+  });
+  try {
+    const { TabArchive } = h;
+    const makeWin = ({ unsynced = false } = {}) => ({
+      closed: false,
+      document: {
+        documentElement: {
+          hasAttribute: attr => unsynced && attr === "zen-unsynced-window",
+        },
+      },
+    });
+    const win1 = makeWin();
+    const win2 = makeWin();
+    const winUnsynced = makeWin({ unsynced: true });
+    const ownerEntry = { id: "from-w1", url: "https://youtube.com/watch?v=1" };
+
+    TabArchive.registerWindow(win1, {
+      getSyncedTabStates: () => ({
+        protectedSyncIds: [],
+        lastAccessedBySyncId: [],
+        snoozedUntilBySyncId: [],
+        ownedSyncIds: ["sync-yt"],
+        ownerUrlBySyncId: [["sync-yt", "https://youtube.com/watch?v=1"]],
+      }),
+      findSyncedOwner: syncId =>
+        syncId === "sync-yt" || syncId === "sync-pinned"
+          ? {
+              tab: { id: syncId, _zenContentsVisible: true },
+              getUrl: () => ownerEntry.url,
+              flush: async () => {},
+              buildEntry: () => ({ ...ownerEntry }),
+            }
+          : null,
+      async scanAndArchive() {
+        return [];
+      },
+    });
+    TabArchive.registerWindow(win2, {
+      getSyncedTabStates: () => ({
+        protectedSyncIds: [],
+        lastAccessedBySyncId: [],
+        snoozedUntilBySyncId: [],
+        ownedSyncIds: [],
+        ownerUrlBySyncId: [],
+      }),
+      findSyncedOwner: () => null,
+      async scanAndArchive() {
+        return [];
+      },
+    });
+    TabArchive.registerWindow(winUnsynced, {
+      findSyncedOwner: () => ({ tab: { id: "sync-yt", _zenContentsVisible: true } }),
+      async scanAndArchive() {
+        return [];
+      },
+    });
+
+    // Full sync: win2 resolves both unpinned and pinned owners from win1; getSyncedTabState carries ownership + URL
+    assert.equal(TabArchive.findSyncedOwner(win2, "sync-yt", { pinned: false })?.getUrl(), ownerEntry.url);
+    assert.equal(TabArchive.findSyncedOwner(win2, "sync-pinned", { pinned: true })?.getUrl(), ownerEntry.url);
+    assert.equal(TabArchive.findSyncedOwner(win1, "sync-yt", { pinned: false }), null);
+    assert.equal(TabArchive.findSyncedOwner(winUnsynced, "sync-yt", { pinned: false }), null);
+
+    const stateForWin2 = TabArchive.getSyncedTabState(win2);
+    assert.equal(stateForWin2.ownedByOtherSyncIds.has("sync-yt"), true);
+    assert.equal(stateForWin2.ownerUrlBySyncId.get("sync-yt"), "https://youtube.com/watch?v=1");
+
+    // Sync-only-pinned-tabs: pinned tabs STILL resolve owner across synced windows, unpinned tabs do NOT
+    h.prefs.set("zen.window-sync.sync-only-pinned-tabs", true);
+    assert.equal(TabArchive.findSyncedOwner(win2, "sync-yt", { pinned: false }), null);
+    assert.equal(TabArchive.findSyncedOwner(win2, "sync-pinned", { pinned: true })?.getUrl(), ownerEntry.url);
+
+    // Sync disabled: neither pinned nor unpinned resolves across windows
+    h.prefs.set("zen.window-sync.enabled", false);
+    assert.equal(TabArchive.findSyncedOwner(win2, "sync-pinned", { pinned: true }), null);
+
+    // Closing window & privateWindowOrDisabled are excluded from isSyncedWindow
+    h.prefs.set("zen.window-sync.enabled", true);
+    h.prefs.set("zen.window-sync.sync-only-pinned-tabs", false);
+    win1._zenClosingWindow = true;
+    assert.equal(TabArchive.isSyncedWindow(win1), false);
+    assert.equal(TabArchive.findSyncedOwner(win2, "sync-yt", { pinned: false }), null);
+    win1._zenClosingWindow = false;
+    win1.gZenWorkspaces = { privateWindowOrDisabled: true };
+    assert.equal(TabArchive.isSyncedWindow(win1), false);
   } finally {
     await h.cleanup();
   }

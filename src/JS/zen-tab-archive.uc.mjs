@@ -48,26 +48,45 @@ let tornDown = false;
 let windowApi = null;
 let urlbarRefreshHook = null;
 
-function onCleanup(fn) {
+let teardownOptions = { windowClosing: false };
+
+function onCleanup(fn, { onWindowClose = false } = {}) {
   if (tornDown) {
-    try {
-      fn();
-    } catch {}
+    if (!teardownOptions.windowClosing || onWindowClose) {
+      try {
+        fn(teardownOptions);
+      } catch {}
+    }
     return;
   }
-  windowCleanups.push(fn);
+  windowCleanups.push({ fn, onWindowClose });
 }
 
-function teardown() {
+function onWindowUnload() {
+  teardown({ windowClosing: true });
+}
+
+function onModUnload() {
+  teardown({ windowClosing: Boolean(window.closed || window._zenClosingWindow) });
+}
+
+function teardown({ windowClosing = false } = {}) {
   if (tornDown) {
     return;
   }
   tornDown = true;
-  window.removeEventListener("unload", teardown);
-  window.removeUnloadListener?.(teardown);
-  for (const cleanup of [...windowCleanups].reverse()) {
+  teardownOptions = { windowClosing };
+  window.removeEventListener("beforeunload", onWindowUnload, { capture: true });
+  window.removeEventListener("unload", onWindowUnload);
+  // Skip window-local DOM/CSS/menu teardown when the window itself is closing;
+  // Gecko destroys the document in bulk and skipping avoids needless reflows
+  // or side effects (like mutating Zen Library's active tab pref).
+  for (const { fn, onWindowClose } of [...windowCleanups].reverse()) {
+    if (windowClosing && !onWindowClose) {
+      continue;
+    }
     try {
-      cleanup();
+      fn(teardownOptions);
     } catch {}
   }
   windowCleanups.length = 0;
@@ -262,6 +281,9 @@ if (!isUnsupportedWindow) {
     if (tornDown) {
       return;
     }
+    // Re-register L10nFileSource and UrlbarProvider immediately if TabArchive was
+    // previously deactivated (e.g. Sine disable/re-enable or closing last normal window).
+    TabArchive.ensureActive();
     // Mark as optional so missing translations in non-en-US app locales fall back
     // per-key to en-US without rejecting the browser's primary locale bundle.
     document.l10n?.addResourceIds([{ path: "zen-tab-archive.ftl", optional: true }]);
@@ -305,6 +327,9 @@ if (!isUnsupportedWindow) {
       restoreEntries: (entries, opts) => engine.restoreEntries(entries, opts),
       refreshPendingBucket: opts => engine.refreshPendingBucket(opts),
       getProtectedSyncIds: opts => engine.getProtectedSyncIds(opts),
+      getSyncedTabStates: opts => engine.getSyncedTabStates(opts),
+      applySyncedTabState: updates => engine.applySyncedTabState(updates),
+      findSyncedOwner: syncId => engine.findSyncedOwner(syncId),
       onUrlbarSuggestionsChanged: () => urlbarRefreshHook?.(),
     });
     TabArchive.startupDone();
@@ -332,8 +357,11 @@ if (!isUnsupportedWindow) {
   };
   window.gZenTabArchive = windowApi;
 
-  window.addUnloadListener?.(teardown);
-  window.addEventListener("unload", teardown, { once: true });
+  window.addUnloadListener?.(onModUnload);
+  // Capture-phase beforeunload fires strictly before Sine's bubble-phase beforeunload
+  // listener (which invokes addUnloadListener callbacks on normal window close).
+  window.addEventListener("beforeunload", onWindowUnload, { capture: true, once: true });
+  window.addEventListener("unload", onWindowUnload, { once: true });
 
   if (gBrowserInit.delayedStartupFinished) {
     init();
@@ -346,10 +374,13 @@ if (!isUnsupportedWindow) {
       init();
     };
     Services.obs.addObserver(observer, "browser-delayed-startup-finished");
-    onCleanup(() => {
-      try {
-        Services.obs.removeObserver(observer, "browser-delayed-startup-finished");
-      } catch {}
-    });
+    onCleanup(
+      () => {
+        try {
+          Services.obs.removeObserver(observer, "browser-delayed-startup-finished");
+        } catch {}
+      },
+      { onWindowClose: true }
+    );
   }
 }

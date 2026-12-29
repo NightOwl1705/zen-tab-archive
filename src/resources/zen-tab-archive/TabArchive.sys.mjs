@@ -507,7 +507,199 @@ class TabArchiveStore {
     });
   }
 
+  // --- Window Sync & Window Registry -----------------------------------------
+
+  isWindowSyncEnabled() {
+    try {
+      return Services.prefs.getBoolPref("zen.window-sync.enabled", true);
+    } catch {
+      return false;
+    }
+  }
+
+  isUnpinnedWindowSyncEnabled() {
+    try {
+      return (
+        this.isWindowSyncEnabled() &&
+        !Services.prefs.getBoolPref("zen.window-sync.sync-only-pinned-tabs", false)
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  isSyncedWindow(win) {
+    return (
+      !!win &&
+      !win.closed &&
+      !win._zenClosingWindow &&
+      !win.gZenWorkspaces?.privateWindowOrDisabled &&
+      this.isWindowSyncEnabled() &&
+      !win.document?.documentElement?.hasAttribute?.("zen-unsynced-window")
+    );
+  }
+
+  isSyncedUnpinnedWindow(win) {
+    return this.isSyncedWindow(win) && this.isUnpinnedWindowSyncEnabled();
+  }
+
+  /**
+   * Finds the synced window/tab that currently owns the live browser contents
+   * (`tab._zenContentsVisible === true`) for `syncId`.
+   *
+   * Respects both `zen.window-sync.enabled` and `zen.window-sync.sync-only-pinned-tabs`:
+   * pinned tabs still sync across synced windows in pinned-only mode, whereas
+   * unpinned tabs only resolve across windows in full sync mode.
+   */
+  findSyncedOwner(forWindow, syncId, { pinned = false } = {}) {
+    if (!syncId || !this.isSyncedWindow(forWindow)) {
+      return null;
+    }
+    if (!pinned && !this.isUnpinnedWindowSyncEnabled()) {
+      return null;
+    }
+    for (const [win, hooks] of [...this.#windows]) {
+      if (win === forWindow || !this.isSyncedWindow(win)) {
+        continue;
+      }
+      if (typeof hooks?.findSyncedOwner !== "function") {
+        continue;
+      }
+      try {
+        const owner = hooks.findSyncedOwner(syncId);
+        if (owner) {
+          return owner;
+        }
+      } catch (e) {
+        console.error("Zen Tab Archive: failed to resolve synced owner tab", e);
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Aggregates synced unpinned tab protection, latest activity timestamps,
+   * snooze deadlines, and live content ownership from all *other* synced windows.
+   *
+   * Returns `null` when unpinned window sync is inactive (e.g. window sync
+   * disabled, `zen.window-sync.sync-only-pinned-tabs = true`, unsynced window,
+   * or only one synced window is open).
+   */
+  getSyncedTabState(forWindow, { skipAudible = this.shouldSkipAudible(), extraProtectedSyncIds = null } = {}) {
+    if (!this.isSyncedUnpinnedWindow(forWindow)) {
+      return null;
+    }
+    const protectedSyncIds = new Set(extraProtectedSyncIds ?? []);
+    const lastAccessedBySyncId = new Map();
+    const snoozedUntilBySyncId = new Map();
+    const ownedByOtherSyncIds = new Set();
+    const ownerUrlBySyncId = new Map();
+    let otherSyncedCount = 0;
+
+    for (const [win, hooks] of [...this.#windows]) {
+      if (win === forWindow || !this.isSyncedUnpinnedWindow(win)) {
+        continue;
+      }
+      otherSyncedCount++;
+      try {
+        if (typeof hooks?.getSyncedTabStates === "function") {
+          const snap = hooks.getSyncedTabStates({ skipAudible });
+          if (snap) {
+            for (const syncId of snap.protectedSyncIds ?? []) {
+              if (typeof syncId === "string" && syncId) {
+                protectedSyncIds.add(syncId);
+              }
+            }
+            for (const [syncId, ts] of snap.lastAccessedBySyncId ?? []) {
+              if (typeof syncId === "string" && syncId && Number.isFinite(ts) && ts > 0) {
+                const prev = lastAccessedBySyncId.get(syncId) || 0;
+                if (ts > prev) {
+                  lastAccessedBySyncId.set(syncId, ts);
+                }
+              }
+            }
+            for (const [syncId, ts] of snap.snoozedUntilBySyncId ?? []) {
+              if (typeof syncId === "string" && syncId && Number.isFinite(ts) && ts > 0) {
+                const prev = snoozedUntilBySyncId.get(syncId) || 0;
+                if (ts > prev) {
+                  snoozedUntilBySyncId.set(syncId, ts);
+                }
+              }
+            }
+            if (typeof hooks?.scanAndArchive === "function") {
+              for (const syncId of snap.ownedSyncIds ?? []) {
+                if (typeof syncId === "string" && syncId) {
+                  ownedByOtherSyncIds.add(syncId);
+                }
+              }
+            }
+            for (const [syncId, url] of snap.ownerUrlBySyncId ?? []) {
+              if (typeof syncId === "string" && syncId && typeof url === "string" && url) {
+                ownerUrlBySyncId.set(syncId, url);
+              }
+            }
+          }
+          continue;
+        }
+        if (typeof hooks?.getProtectedSyncIds === "function") {
+          for (const syncId of hooks.getProtectedSyncIds({ skipAudible }) ?? []) {
+            if (typeof syncId === "string" && syncId) {
+              protectedSyncIds.add(syncId);
+            }
+          }
+        }
+      } catch (e) {
+        console.error("Zen Tab Archive: failed to collect synced tab state", e);
+      }
+    }
+
+    if (!otherSyncedCount && !protectedSyncIds.size) {
+      return null;
+    }
+    return {
+      protectedSyncIds,
+      lastAccessedBySyncId,
+      snoozedUntilBySyncId,
+      ownedByOtherSyncIds,
+      ownerUrlBySyncId,
+    };
+  }
+
+  /**
+   * Propagates per-tab protection/activity updates (excluded, snooze, touch)
+   * from `sourceWindow` to all other synced unpinned windows.
+   */
+  propagateSyncedTabState(sourceWindow, updates) {
+    if (!Array.isArray(updates) || !updates.length || !this.isSyncedUnpinnedWindow(sourceWindow)) {
+      return;
+    }
+    for (const [win, hooks] of [...this.#windows]) {
+      if (win === sourceWindow || !this.isSyncedUnpinnedWindow(win)) {
+        continue;
+      }
+      if (typeof hooks?.applySyncedTabState !== "function") {
+        continue;
+      }
+      try {
+        hooks.applySyncedTabState(updates);
+      } catch (e) {
+        console.error("Zen Tab Archive: failed to propagate synced tab state", e);
+      }
+    }
+  }
+
   // --- Window registry & Restoring -------------------------------------------
+
+  ensureActive() {
+    if (this.#shuttingDown) {
+      return;
+    }
+    this.#deactivated = false;
+    this.#registerL10n();
+    if (!this.#urlbarProvider) {
+      this.#registerUrlbarProvider();
+    }
+  }
 
   registerWindow(window, hooks) {
     if (lazy.PrivateBrowsingUtils.isWindowPrivate(window)) {
@@ -517,10 +709,7 @@ class TabArchiveStore {
     this.#deactivated = false;
     this.#windows.set(window, hooks);
     if (wasEmpty && !this.#shuttingDown) {
-      this.#registerL10n();
-      if (!this.#urlbarProvider) {
-        this.#registerUrlbarProvider();
-      }
+      this.ensureActive();
       this.#rescheduleTimer();
     }
   }
@@ -730,26 +919,28 @@ class TabArchiveStore {
       };
       let archivedCount = 0;
       const windows = [...this.#windows];
-      const protectedSyncIds = new Set();
-      for (const [win, hooks] of windows) {
-        if (win.closed || typeof hooks?.getProtectedSyncIds !== "function") {
-          continue;
-        }
-        try {
-          for (const syncId of hooks.getProtectedSyncIds({ skipAudible }) ?? []) {
-            if (typeof syncId === "string" && syncId) {
-              protectedSyncIds.add(syncId);
-            }
-          }
-        } catch (e) {
-          console.error("Zen Tab Archive: failed to collect protected sync IDs", e);
-        }
-      }
+      const syncedWindows = windows.filter(([win]) => this.isSyncedUnpinnedWindow(win));
+      const topWindow = syncedWindows.length > 1 ? this.#pickWindow() : null;
+      const toastOwnerWin =
+        syncedWindows.length > 1
+          ? syncedWindows.some(([win]) => win === topWindow)
+            ? topWindow
+            : syncedWindows[0][0]
+          : null;
+      const archivedSyncIds = new Set();
 
       for (const [win, hooks] of windows) {
         if (win.closed || !hooks?.scanAndArchive) {
           continue;
         }
+        const isSynced = this.isSyncedUnpinnedWindow(win);
+        const syncedTabState = isSynced
+          ? this.getSyncedTabState(win, { skipAudible, extraProtectedSyncIds: archivedSyncIds })
+          : null;
+        const winProtectedSyncIds = syncedTabState?.protectedSyncIds ?? new Set();
+        const baselineProtected = new Set(winProtectedSyncIds);
+        const winShowToast =
+          askBeforeArchive && isSynced && toastOwnerWin ? showToast && win === toastOwnerWin : showToast;
         try {
           const entries = await hooks.scanAndArchive({
             workspaceId,
@@ -757,15 +948,25 @@ class TabArchiveStore {
             skipAudible,
             excludedDomains,
             excludedUrls,
-            protectedSyncIds,
-            showToast,
+            protectedSyncIds: winProtectedSyncIds,
+            syncedTabState,
+            showToast: winShowToast,
             askBeforeArchive,
           });
+          if (isSynced) {
+            for (const syncId of winProtectedSyncIds) {
+              if (!baselineProtected.has(syncId)) {
+                archivedSyncIds.add(syncId);
+              }
+            }
+          }
           if (entries?.length) {
             archivedCount += entries.length;
-            for (const entry of entries) {
-              if (typeof entry?._syncId === "string" && entry._syncId) {
-                protectedSyncIds.add(entry._syncId);
+            if (isSynced) {
+              for (const entry of entries) {
+                if (typeof entry?._syncId === "string" && entry._syncId) {
+                  archivedSyncIds.add(entry._syncId);
+                }
               }
             }
           }
