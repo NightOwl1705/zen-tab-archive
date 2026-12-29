@@ -20,6 +20,7 @@ import {
   groupRestoredSplitTabs,
   isBlankOrInternalUrl,
   isSafeIcon,
+  isTabAutoArchiveStateEligible,
   isUrlExcludedByDomain,
   isUrlExcludedByUrlList,
   parseDuration,
@@ -807,6 +808,32 @@ export function createTabEngine(deps) {
     return { urlState, domainState };
   }
 
+  function toggleUrlExclusion(url, mode = "toggle") {
+    const res = store.toggleExcludedUrl(url, mode);
+    if (res?.changed) {
+      toast(
+        res.excluded
+          ? "zen-tab-archive-toast-url-excluded"
+          : "zen-tab-archive-toast-url-unexcluded",
+        { timeout: 3000 }
+      );
+    }
+    return res;
+  }
+
+  function toggleDomainExclusion(url, mode = "toggle") {
+    const res = store.toggleExcludedDomain(url, mode);
+    if (res?.changed && res.domain) {
+      toast(
+        res.excluded
+          ? "zen-tab-archive-toast-domain-excluded"
+          : "zen-tab-archive-toast-domain-unexcluded",
+        { l10nArgs: { domain: res.domain }, timeout: 3000 }
+      );
+    }
+    return res;
+  }
+
   function isSpaceLocked(workspaceId) {
     if (!workspaceId) {
       return false;
@@ -990,38 +1017,36 @@ export function createTabEngine(deps) {
     }
   }
 
+  function readTabStateFlags(tab, { protectedSyncIds = null } = {}) {
+    const workspaceId = tab?.getAttribute?.("zen-workspace-id") || getActiveWorkspaceId();
+    return {
+      workspaceId,
+      isPrivate,
+      isConnected: !!tab?.isConnected && tab.ownerDocument === document,
+      closing: !!tab?.closing,
+      hasBrowser: !!tab?.linkedBrowser,
+      selected: !!tab?.selected || tab === gBrowser?.selectedTab,
+      pinned: !!tab?.pinned,
+      isEssential: !!tab?.hasAttribute("zen-essential"),
+      inFolder: !!(tab?.group?.isZenFolder || tab?.closest?.("zen-folder")),
+      isEmptyTab: !!tab?.hasAttribute("zen-empty-tab"),
+      isGlance: !!(tab?.hasAttribute("zen-glance-tab") || tab?.hasAttribute("glance-id")),
+      isLiveFolderItem: !!tab?.hasAttribute("zen-live-folder-item-id"),
+      undiscardable: !!tab?.undiscardable,
+      zenModeActive: !!tab?.linkedBrowser?.zenModeActive,
+      isSpaceLocked: isSpaceLocked(workspaceId),
+      hasActiveWebRTC: hasActiveWebRTC(tab),
+      protectedSyncTab: !!(protectedSyncIds && tab?.id && protectedSyncIds.has(tab.id)),
+      excluded: isTabManuallyExcluded(tab),
+      soundPlaying: !!(tab?.soundPlaying || tab?.hasAttribute("soundplaying")),
+      pictureInPicture: !!(tab?.pictureinpicture || tab?.hasAttribute("pictureinpicture")),
+    };
+  }
+
   function isAutoArchivableTabState(tab, skipAudible = true, protectedSyncIds = null) {
-    if (!canManualArchive(tab)) {
-      return false;
-    }
-    const workspaceId = tab.getAttribute?.("zen-workspace-id") || getActiveWorkspaceId();
-    if (
-      tab.selected ||
-      tab === gBrowser?.selectedTab ||
-      tab.pinned ||
-      tab.hasAttribute("zen-essential") ||
-      tab.group?.isZenFolder ||
-      tab.closest?.("zen-folder") ||
-      tab.hasAttribute("zen-live-folder-item-id") ||
-      tab.undiscardable ||
-      tab.linkedBrowser?.zenModeActive ||
-      isSpaceLocked(workspaceId) ||
-      hasActiveWebRTC(tab) ||
-      (protectedSyncIds && tab.id && protectedSyncIds.has(tab.id)) ||
-      isTabManuallyExcluded(tab)
-    ) {
-      return false;
-    }
-    if (
-      skipAudible &&
-      (tab.soundPlaying ||
-        tab.hasAttribute("soundplaying") ||
-        tab.pictureinpicture ||
-        tab.hasAttribute("pictureinpicture"))
-    ) {
-      return false;
-    }
-    return true;
+    return isTabAutoArchiveStateEligible(readTabStateFlags(tab, { protectedSyncIds }), {
+      skipAudible,
+    });
   }
 
   function describeTab(
@@ -1035,62 +1060,25 @@ export function createTabEngine(deps) {
       syncedTabState = null,
     } = {}
   ) {
-    const isConnected = !!tab?.isConnected && tab.ownerDocument === document;
-    const closing = !!tab?.closing;
-    const hasBrowser = !!tab?.linkedBrowser;
-    const selected = !!tab?.selected || tab === gBrowser?.selectedTab;
-    const pinned = !!tab?.pinned;
-    const isEssential = !!tab?.hasAttribute("zen-essential");
-    const inFolder = !!(tab?.group?.isZenFolder || tab?.closest?.("zen-folder"));
-    const isEmptyTab = !!tab?.hasAttribute("zen-empty-tab");
-    const isGlance = !!(tab?.hasAttribute("zen-glance-tab") || tab?.hasAttribute("glance-id"));
-    const isLiveFolderItem = !!tab?.hasAttribute("zen-live-folder-item-id");
-    const undiscardable = !!tab?.undiscardable;
-    const zenModeActive = !!tab?.linkedBrowser?.zenModeActive;
-    const excluded = isTabManuallyExcluded(tab);
     const effectiveProtectedIds = protectedSyncIds || syncedTabState?.protectedSyncIds || null;
+    const flags = readTabStateFlags(tab, { protectedSyncIds: effectiveProtectedIds });
     const syncedSnoozedUntil = tab?.id ? syncedTabState?.snoozedUntilBySyncId?.get(tab.id) || 0 : 0;
     const snoozedUntil = Math.max(getTabSnoozedUntil(tab), syncedSnoozedUntil);
-    const soundPlaying = !!(tab?.soundPlaying || tab?.hasAttribute("soundplaying"));
-    const pictureInPicture = !!(tab?.pictureinpicture || tab?.hasAttribute("pictureinpicture"));
-    const workspaceId = tab?.getAttribute?.("zen-workspace-id") || getActiveWorkspaceId();
-    const lockedSpace = isSpaceLocked(workspaceId);
-    const activeWebRTC = hasActiveWebRTC(tab);
-    const protectedSyncTab = !!(
-      effectiveProtectedIds &&
-      tab?.id &&
-      effectiveProtectedIds.has(tab.id)
-    );
     const syncedLastAccessed = tab?.id ? syncedTabState?.lastAccessedBySyncId?.get(tab.id) || 0 : 0;
     const lastAccessed = Math.max(getEffectiveLastAccessed(tab, now), syncedLastAccessed);
     const splitGroupId = getSplitGroupId(tab);
 
     const effectiveThreshold =
-      typeof getThresholdMs === "function" ? getThresholdMs({ workspaceId }) : thresholdMs;
+      typeof getThresholdMs === "function"
+        ? getThresholdMs({ workspaceId: flags.workspaceId })
+        : thresholdMs;
     const disabledForTab = typeof getThresholdMs === "function" && effectiveThreshold === null;
     const hasDueFilter = effectiveThreshold > 0 || typeof getThresholdMs === "function";
 
     const cheaplyExcluded =
-      isPrivate ||
       disabledForTab ||
-      !isConnected ||
-      closing ||
-      !hasBrowser ||
-      selected ||
-      pinned ||
-      isEssential ||
-      inFolder ||
-      isEmptyTab ||
-      isGlance ||
-      isLiveFolderItem ||
-      undiscardable ||
-      zenModeActive ||
-      lockedSpace ||
-      activeWebRTC ||
-      protectedSyncTab ||
-      excluded ||
+      !isTabAutoArchiveStateEligible(flags, { skipAudible }) ||
       (hasDueFilter && snoozedUntil > 0 && now < snoozedUntil) ||
-      (skipAudible && (soundPlaying || pictureInPicture)) ||
       (effectiveThreshold > 0 && now - lastAccessed < effectiveThreshold);
 
     let url = tab.linkedBrowser?.currentURI?.spec || "";
@@ -1112,27 +1100,8 @@ export function createTabEngine(deps) {
     return {
       id: stableTabKey(tab),
       tab,
-      workspaceId,
-      isPrivate,
-      isConnected,
-      closing,
-      hasBrowser,
-      selected,
-      pinned,
-      isEssential,
-      inFolder,
-      isEmptyTab,
-      isGlance,
-      isLiveFolderItem,
-      undiscardable,
-      zenModeActive,
-      isSpaceLocked: lockedSpace,
-      hasActiveWebRTC: activeWebRTC,
-      protectedSyncTab,
-      excluded,
+      ...flags,
       snoozedUntil,
-      soundPlaying,
-      pictureInPicture,
       title: tab?.zenStaticLabel || tab?.label || url,
       url,
       lastAccessed,
@@ -2373,6 +2342,8 @@ export function createTabEngine(deps) {
     canExcludeTabFromAutoArchive,
     getTabUrlForExclusion,
     syncUrlDomainExclusionItems,
+    toggleUrlExclusion,
+    toggleDomainExclusion,
     isTabManuallyExcluded,
     setTabsExcluded,
     expandTabsWithSplitPeers,

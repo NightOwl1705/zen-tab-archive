@@ -776,16 +776,15 @@ export function isBlankOrInternalUrl(url) {
 }
 
 /**
- * Checks whether a single tab descriptor passes all non-time auto-archive exclusions.
+ * Checks non-URL, non-time tab state flags for auto-archive eligibility.
+ * Shared by `isTabAutoArchiveEligibleBase` and `TabEngine` fast-path checks
+ * so browser tab exclusion flags live in a single place.
  *
  * @param {object} desc
- * @param {{ skipAudible?: boolean, excludedDomains?: string[], excludedUrls?: string[] }} [options]
+ * @param {{ skipAudible?: boolean }} [options]
  * @returns {boolean}
  */
-export function isTabAutoArchiveEligibleBase(
-  desc,
-  { skipAudible = true, excludedDomains = [], excludedUrls = [] } = {}
-) {
+export function isTabAutoArchiveStateEligible(desc, { skipAudible = true } = {}) {
   if (!desc || desc.isPrivate) {
     return false;
   }
@@ -810,6 +809,23 @@ export function isTabAutoArchiveEligibleBase(
     return false;
   }
   if (skipAudible && (desc.soundPlaying || desc.pictureInPicture)) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Checks whether a single tab descriptor passes all non-time auto-archive exclusions.
+ *
+ * @param {object} desc
+ * @param {{ skipAudible?: boolean, excludedDomains?: string[], excludedUrls?: string[] }} [options]
+ * @returns {boolean}
+ */
+export function isTabAutoArchiveEligibleBase(
+  desc,
+  { skipAudible = true, excludedDomains = [], excludedUrls = [] } = {}
+) {
+  if (!isTabAutoArchiveStateEligible(desc, { skipAudible })) {
     return false;
   }
   if (isBlankOrInternalUrl(desc.url)) {

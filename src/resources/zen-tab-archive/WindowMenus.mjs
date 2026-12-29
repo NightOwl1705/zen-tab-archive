@@ -388,15 +388,7 @@ export function createWindowMenus(deps) {
       if (tabs.length !== 1) {
         return;
       }
-      const res = store.toggleExcludedUrl(engine.getTabUrlForExclusion(tabs[0]));
-      if (res.changed) {
-        engine.toast(
-          res.excluded
-            ? "zen-tab-archive-toast-url-excluded"
-            : "zen-tab-archive-toast-url-unexcluded",
-          { timeout: 3000 }
-        );
-      }
+      engine.toggleUrlExclusion(engine.getTabUrlForExclusion(tabs[0]));
     });
 
     excludeDomainItem.addEventListener("command", () => {
@@ -404,15 +396,7 @@ export function createWindowMenus(deps) {
       if (tabs.length !== 1) {
         return;
       }
-      const res = store.toggleExcludedDomain(engine.getTabUrlForExclusion(tabs[0]));
-      if (res.changed && res.domain) {
-        engine.toast(
-          res.excluded
-            ? "zen-tab-archive-toast-domain-excluded"
-            : "zen-tab-archive-toast-domain-unexcluded",
-          { l10nArgs: { domain: res.domain }, timeout: 3000 }
-        );
-      }
+      engine.toggleDomainExclusion(engine.getTabUrlForExclusion(tabs[0]));
     });
 
     onCleanup(() => {

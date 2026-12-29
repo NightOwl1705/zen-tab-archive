@@ -444,21 +444,12 @@ export function createPendingReviewPanel({ document, window, store, engine }) {
         break;
       case "exclude-url":
         if (tabs.length === 1) {
-          const res = store.toggleExcludedUrl(engine.getTabUrlForExclusion(tabs[0]), "add");
-          if (res.changed) {
-            engine.toast("zen-tab-archive-toast-url-excluded", { timeout: 3000 });
-          }
+          engine.toggleUrlExclusion(engine.getTabUrlForExclusion(tabs[0]), "add");
         }
         break;
       case "exclude-domain":
         if (tabs.length === 1) {
-          const res = store.toggleExcludedDomain(engine.getTabUrlForExclusion(tabs[0]), "add");
-          if (res.changed && res.domain) {
-            engine.toast("zen-tab-archive-toast-domain-excluded", {
-              l10nArgs: { domain: res.domain },
-              timeout: 3000,
-            });
-          }
+          engine.toggleDomainExclusion(engine.getTabUrlForExclusion(tabs[0]), "add");
         }
         break;
     }

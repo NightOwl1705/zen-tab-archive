@@ -748,30 +748,12 @@ export function createLibraryController(deps) {
             case "copy":
               this.#copy(entry);
               break;
-            case "exclude-url": {
-              const res = activeStore.toggleExcludedUrl(entry.url);
-              if (res.changed) {
-                activeEngine.toast(
-                  res.excluded
-                    ? "zen-tab-archive-toast-url-excluded"
-                    : "zen-tab-archive-toast-url-unexcluded",
-                  { timeout: 3000 }
-                );
-              }
+            case "exclude-url":
+              activeEngine.toggleUrlExclusion(entry.url);
               break;
-            }
-            case "exclude-domain": {
-              const res = activeStore.toggleExcludedDomain(entry.url);
-              if (res.changed && res.domain) {
-                activeEngine.toast(
-                  res.excluded
-                    ? "zen-tab-archive-toast-domain-excluded"
-                    : "zen-tab-archive-toast-domain-unexcluded",
-                  { l10nArgs: { domain: res.domain }, timeout: 3000 }
-                );
-              }
+            case "exclude-domain":
+              activeEngine.toggleDomainExclusion(entry.url);
               break;
-            }
             case "remove":
               this.#remove(entry);
               break;

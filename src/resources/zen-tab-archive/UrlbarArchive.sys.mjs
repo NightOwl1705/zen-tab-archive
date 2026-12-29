@@ -178,9 +178,11 @@ export function registerUrlbarArchive(store, { getTopWindow = () => null } = {})
     }
 
     // Suppress `@Archived` in private windows where Zen Tab Archive is inactive.
-    const restrictProvider = manager.getProvider?.("UrlbarProviderRestrictKeywords");
-    if (typeof restrictProvider?.startQuery === "function") {
-      const origStartQuery = restrictProvider.startQuery;
+    const wrapPrivateStartQuery = provider => {
+      if (typeof provider?.startQuery !== "function") {
+        return;
+      }
+      const origStartQuery = provider.startQuery;
       const wrappedStartQuery = function (queryContext, addCallback, controller) {
         if (!queryContext?.isPrivate) {
           return origStartQuery.call(this, queryContext, addCallback, controller);
@@ -193,18 +195,19 @@ export function registerUrlbarArchive(store, { getTopWindow = () => null } = {})
         };
         return origStartQuery.call(this, queryContext, filteredAdd, controller);
       };
-      restrictProvider.startQuery = wrappedStartQuery;
+      provider.startQuery = wrappedStartQuery;
       cleanups.push(() => {
-        if (restrictProvider.startQuery === wrappedStartQuery) {
-          restrictProvider.startQuery = origStartQuery;
+        if (provider.startQuery === wrappedStartQuery) {
+          provider.startQuery = origStartQuery;
         }
       });
-    }
+    };
+
+    wrapPrivateStartQuery(manager.getProvider?.("UrlbarProviderRestrictKeywords"));
 
     const autofillProvider = manager.getProvider?.("UrlbarProviderRestrictKeywordsAutofill");
     if (typeof autofillProvider?.isActive === "function") {
       const origIsActive = autofillProvider.isActive;
-      const origStartQuery = autofillProvider.startQuery;
       const wrappedIsActive = async function (queryContext) {
         if (
           queryContext?.isPrivate &&
@@ -231,33 +234,12 @@ export function registerUrlbarArchive(store, { getTopWindow = () => null } = {})
         return origIsActive.call(this, queryContext);
       };
       autofillProvider.isActive = wrappedIsActive;
-      let wrappedAutofillStartQuery = null;
-      if (typeof origStartQuery === "function") {
-        wrappedAutofillStartQuery = function (queryContext, addCallback, controller) {
-          if (!queryContext?.isPrivate) {
-            return origStartQuery.call(this, queryContext, addCallback, controller);
-          }
-          const filteredAdd = (prov, result) => {
-            if (result?.payload?.keyword === ARCHIVE_RESTRICT_TOKEN) {
-              return;
-            }
-            addCallback(prov, result);
-          };
-          return origStartQuery.call(this, queryContext, filteredAdd, controller);
-        };
-        autofillProvider.startQuery = wrappedAutofillStartQuery;
-      }
       cleanups.push(() => {
         if (autofillProvider.isActive === wrappedIsActive) {
           autofillProvider.isActive = origIsActive;
         }
-        if (
-          wrappedAutofillStartQuery &&
-          autofillProvider.startQuery === wrappedAutofillStartQuery
-        ) {
-          autofillProvider.startQuery = origStartQuery;
-        }
       });
+      wrapPrivateStartQuery(autofillProvider);
     }
 
     class ZenTabArchiveUrlbarProvider extends UrlbarProvider {
