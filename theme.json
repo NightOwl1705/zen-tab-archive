@@ -15,7 +15,7 @@
   "preferences": "preferences.json",
   "supportsUnload": true,
   "createdAt": "2026-12-20",
-  "updatedAt": "2026-12-29T14:58:38Z",
+  "updatedAt": "2026-12-30T06:46:27Z",
   "scripts": {
     "src/JS/zen-tab-archive.uc.mjs": {
       "include": [

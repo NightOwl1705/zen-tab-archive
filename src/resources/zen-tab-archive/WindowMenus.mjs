@@ -229,12 +229,12 @@ export function createWindowMenus(deps) {
       item.after(undoItem);
     }
 
-    const contextTabs = () => {
-      const tabs = window.TabContextMenu?.contextTabs ?? [
+    const rawContextTabs = () =>
+      window.TabContextMenu?.contextTabs ?? [
         window.TabContextMenu?.contextTab ?? gBrowser.selectedTab,
       ];
-      return tabs.filter(engine.canManualArchive);
-    };
+
+    const contextTabs = () => rawContextTabs().filter(engine.canManualArchive);
 
     let soonBadgeLabel = "Soon";
     let pendingBadgeLabel = "Pending";
@@ -326,13 +326,28 @@ export function createWindowMenus(deps) {
         }
       }
 
-      item.hidden = !tabs.length;
+      const rawTabs = rawContextTabs();
+      const glanceLockedTabs = !tabs.length
+        ? rawTabs.filter(tab => engine.isGlanceParentTab?.(tab))
+        : [];
       if (!tabs.length) {
+        if (glanceLockedTabs.length) {
+          item.hidden = false;
+          item.disabled = true;
+          document.l10n?.setAttributes(item, "zen-tab-archive-context-menu", {
+            tabCount: glanceLockedTabs.length,
+          });
+        } else {
+          item.hidden = true;
+          item.disabled = false;
+        }
         clearBadge(item);
         splitItem.hidden = true;
         clearBadge(splitItem);
         return;
       }
+      item.hidden = false;
+      item.disabled = false;
       document.l10n?.setAttributes(item, "zen-tab-archive-context-menu", {
         tabCount: tabs.length,
       });

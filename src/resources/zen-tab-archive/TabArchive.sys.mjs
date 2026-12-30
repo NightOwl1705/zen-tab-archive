@@ -1,8 +1,8 @@
 /* Zen Tab Archive: shared archive store, retention pruner, and auto-archive scheduler.
  *
  * One singleton instance is shared across every browser window. Archived tabs
- * (with full SessionStore state) are stored in <profile>/zen-tab-archive.json
- * so they survive restarts.
+ * (with full SessionStore state) are stored in <profile>/zen-tab-archive.jsonlz4
+ * (with automatic migration from legacy zen-tab-archive.json) so they survive restarts.
  */
 
 import {
@@ -11,6 +11,7 @@ import {
   MIN_ARCHIVE_AFTER_MS,
   MS,
   byArchivedAtDesc,
+  compactEntryIcons,
   dedupeArchiveEntries,
   extractDomainForExclusion,
   extractUrlForExclusion,
@@ -36,7 +37,8 @@ ChromeUtils.defineESModuleGetters(lazy, {
   PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
 });
 
-const FILE_NAME = "zen-tab-archive.json";
+const FILE_NAME = "zen-tab-archive.jsonlz4";
+const LEGACY_FILE_NAME = "zen-tab-archive.json";
 const FILE_VERSION = 1;
 const PREF_BRANCH = "zen.tab-archive.";
 const CHANGED_TOPIC = "zen-tab-archive-changed";
@@ -55,8 +57,10 @@ class TabArchiveStore {
   /** @type {Record<string, { mode: "disabled"|"custom", archiveAfter?: string }>} */
   workspaceSettings = {};
   #path = PathUtils.join(PathUtils.profileDir, FILE_NAME);
+  #legacyPath = PathUtils.join(PathUtils.profileDir, LEGACY_FILE_NAME);
   #loaded = null;
   #dirty = false;
+  #pendingLegacyRemove = false;
   #queue = Promise.resolve();
   #windows = new Map();
   #sweepTimer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
@@ -291,19 +295,48 @@ class TabArchiveStore {
   load() {
     this.#loaded ??= (async () => {
       try {
-        const data = await IOUtils.readJSON(this.#path);
+        let data;
+        let fromLegacy = false;
+        try {
+          data = await IOUtils.readJSON(this.#path, { decompress: true });
+        } catch (e) {
+          if (e.name !== "NotFoundError") {
+            throw e;
+          }
+          data = await IOUtils.readJSON(this.#legacyPath);
+          fromLegacy = true;
+        }
         if (
           data?.version > FILE_VERSION ||
           !Array.isArray(data?.entries) ||
           !data.entries.every(validEntry) ||
           !validWorkspaceSettings(data.workspaceSettings)
         ) {
-          throw new Error(`Invalid or unsupported ${FILE_NAME}`);
+          throw new Error(`Invalid or unsupported ${fromLegacy ? LEGACY_FILE_NAME : FILE_NAME}`);
         }
-        this.entries = [...data.entries].sort(byArchivedAtDesc);
+        let compactedAny = false;
+        const compacted = data.entries.map(entry => {
+          const next = compactEntryIcons(entry);
+          if (next !== entry) {
+            compactedAny = true;
+          }
+          return next;
+        });
+        this.entries = compacted.sort(byArchivedAtDesc);
         this.workspaceSettings = data.workspaceSettings
           ? structuredClone(data.workspaceSettings)
           : {};
+        if (fromLegacy) {
+          this.#pendingLegacyRemove = true;
+          try {
+            await this.#save(this.entries, this.workspaceSettings);
+          } catch (e) {
+            this.#dirty = true;
+            console.error("Zen Tab Archive: will retry migrating legacy archive", e);
+          }
+        } else if (compactedAny) {
+          this.#dirty = true;
+        }
         this.#rescheduleTimer();
       } catch (e) {
         if (e.name !== "NotFoundError") {
@@ -317,8 +350,18 @@ class TabArchiveStore {
 
   async #save(entries, workspaceSettings = this.workspaceSettings) {
     const data = { version: FILE_VERSION, entries, workspaceSettings };
-    await IOUtils.writeJSON(this.#path, data, { tmpPath: `${this.#path}.tmp` });
+    await IOUtils.writeJSON(this.#path, data, {
+      tmpPath: `${this.#path}.tmp`,
+      compress: true,
+    });
     this.#dirty = false;
+    if (this.#pendingLegacyRemove) {
+      this.#pendingLegacyRemove = false;
+      await IOUtils.remove?.(this.#legacyPath, { ignoreAbsent: true })?.catch?.(e => {
+        this.#pendingLegacyRemove = true;
+        console.error("Zen Tab Archive: could not remove legacy archive file", e);
+      });
+    }
   }
 
   async #commit(
@@ -335,6 +378,7 @@ class TabArchiveStore {
       }
       this.#dirty = true;
       console.error("Zen Tab Archive: will retry saving archive", e);
+      this.#rescheduleTimer();
     }
     this.entries = sorted;
     this.workspaceSettings = nextWorkspaceSettings;
@@ -459,15 +503,17 @@ class TabArchiveStore {
       }
       await this.load();
       const ids = new Set(this.entries.map(entry => entry.id));
+      const normalized = [];
       for (const entry of entries) {
         if (!validEntry(entry) || ids.has(entry.id)) {
           throw new Error("Invalid or duplicate archive entry");
         }
         ids.add(entry.id);
+        normalized.push(compactEntryIcons(entry));
       }
       const combined = this.shouldDeduplicate()
-        ? dedupeArchiveEntries(entries, this.entries).entries
-        : [...entries, ...this.entries];
+        ? dedupeArchiveEntries(normalized, this.entries).entries
+        : [...normalized, ...this.entries];
       const { kept } = pruneEntries(combined, this.getRetentionMs());
       await this.#commit(kept);
     });
@@ -816,7 +862,14 @@ class TabArchiveStore {
     }
     return this.#enqueue(async () => {
       if (this.#dirty) {
-        await this.#save(this.entries).catch(console.error);
+        try {
+          await this.#save(this.entries);
+          if (!this.isAutoArchiveEnabled() && this.getRetentionMs() === null) {
+            this.#rescheduleTimer();
+          }
+        } catch (e) {
+          console.error(e);
+        }
       }
     });
   }
@@ -840,6 +893,9 @@ class TabArchiveStore {
   #rescheduleTimer() {
     this.#sweepTimer.cancel();
     if (this.#shuttingDown || this.#deactivated) {
+      return;
+    }
+    if (!this.isAutoArchiveEnabled() && this.getRetentionMs() === null && !this.#dirty) {
       return;
     }
     const interval = this.#computeSweepIntervalMs();
@@ -1036,12 +1092,14 @@ class TabArchiveStore {
       ) {
         this.refreshPendingBuckets({ notifyNew: false });
       } else if (data === PREF_BRANCH + "retention") {
+        this.#rescheduleTimer();
         // Don't immediately prune with a stale default when switching to "custom".
         const val = Services.prefs.getStringPref(data, "").trim().toLowerCase();
         if (val !== "custom") {
           this.prune().catch(console.error);
         }
       } else if (data === PREF_BRANCH + "custom-retention") {
+        this.#rescheduleTimer();
         const mode = Services.prefs
           .getStringPref(PREF_BRANCH + "retention", "30d")
           .trim()

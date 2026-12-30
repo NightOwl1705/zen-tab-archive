@@ -62,7 +62,12 @@ function onCleanup(fn, { onWindowClose = false } = {}) {
   windowCleanups.push({ fn, onWindowClose });
 }
 
-function onWindowUnload() {
+function onWindowUnload(event) {
+  // Ignore beforeunload/unload from subdocuments (iframes, extension popups,
+  // in-process about: pages) that capture through the top chrome window.
+  if (event?.target && event.target !== document) {
+    return;
+  }
   teardown({ windowClosing: true });
 }
 
@@ -360,8 +365,10 @@ if (!isUnsupportedWindow) {
   window.addUnloadListener?.(onModUnload);
   // Capture-phase beforeunload fires strictly before Sine's bubble-phase beforeunload
   // listener (which invokes addUnloadListener callbacks on normal window close).
-  window.addEventListener("beforeunload", onWindowUnload, { capture: true, once: true });
-  window.addEventListener("unload", onWindowUnload, { once: true });
+  // Never use { once: true } here: subdocument beforeunload events also capture
+  // through `window` and must not consume the listener before the real window closes.
+  window.addEventListener("beforeunload", onWindowUnload, { capture: true });
+  window.addEventListener("unload", onWindowUnload);
 
   if (gBrowserInit.delayedStartupFinished) {
     init();

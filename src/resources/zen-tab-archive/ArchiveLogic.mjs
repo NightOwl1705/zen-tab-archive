@@ -93,6 +93,49 @@ export function safeIconUrl(
 }
 
 /**
+ * Strips redundant inline `data:` favicons for http(s) entries so archived tabs
+ * rely on Firefox's native `favicons.sqlite` (`page-icon:`) cache instead of
+ * storing tens/hundreds of KB of base64 PNGs inside the archive file.
+ *
+ * Returns a compacted clone if anything changed, or the original entry otherwise.
+ *
+ * @param {object} entry
+ * @returns {object}
+ */
+export function compactEntryIcons(entry) {
+  if (!entry || typeof entry !== "object") {
+    return entry;
+  }
+  const http = isHttpUrl(entry.url);
+  const stripIcon =
+    typeof entry.icon === "string" &&
+    entry.icon !== "" &&
+    ((http && entry.icon.startsWith("data:")) ||
+      (http && entry.icon === `page-icon:${entry.url}`) ||
+      !isSafeIcon(entry.icon));
+  const stateImg = entry.state?.image;
+  const stripStateImg =
+    typeof stateImg === "string" &&
+    ((http && stateImg.startsWith("data:")) ||
+      (http && stateImg === `page-icon:${entry.url}`) ||
+      !isSafeIcon(stateImg) ||
+      (!stripIcon && stateImg === entry.icon));
+  if (!stripIcon && !stripStateImg) {
+    return entry;
+  }
+  const next = { ...entry };
+  if (stripIcon) {
+    next.icon = "";
+  }
+  if (stripStateImg && entry.state) {
+    const nextState = { ...entry.state };
+    delete nextState.image;
+    next.state = nextState;
+  }
+  return next;
+}
+
+/**
  * Parses a human duration string such as "12h", "30m", "7d", "2w", or "never".
  *
  * @param {unknown} input
@@ -1212,6 +1255,21 @@ export function parseUrlbarArchiveQuery(rawSearchString, { inSearchMode = false 
   return { isPrefixed: false, query, tokens };
 }
 
+const urlbarHostCache = new WeakMap();
+
+function cachedNormalizedHost(entry) {
+  const cached = urlbarHostCache.get(entry);
+  if (cached && cached.url === entry.url) {
+    return cached.host;
+  }
+  let host = "";
+  try {
+    host = new URL(entry.url).hostname.replace(/^www\./, "").toLowerCase();
+  } catch {}
+  urlbarHostCache.set(entry, { url: entry.url, host });
+  return host;
+}
+
 /**
  * Matches and ranks archived entries for the URL bar, strictly scoped to
  * `activeWorkspaceId`.
@@ -1265,10 +1323,7 @@ export function matchArchivedEntriesForUrlbar(
   for (const entry of scoped) {
     const title = (entry.title || "").toLowerCase();
     const url = (entry.url || "").toLowerCase();
-    let host = "";
-    try {
-      host = new URL(entry.url).hostname.replace(/^www\./, "").toLowerCase();
-    } catch {}
+    const host = cachedNormalizedHost(entry);
 
     let score = 0;
     let matchedAll = true;

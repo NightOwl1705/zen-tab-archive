@@ -12,6 +12,7 @@
 import {
   MIN_ARCHIVE_AFTER_MS,
   MS,
+  compactEntryIcons,
   computeAutoArchiveRemainingMs,
   countPendingByWorkspace,
   formatDurationShort,
@@ -19,6 +20,7 @@ import {
   getSplitGroupPeers,
   groupRestoredSplitTabs,
   isBlankOrInternalUrl,
+  isHttpUrl,
   isSafeIcon,
   isTabAutoArchiveStateEligible,
   isUrlExcludedByDomain,
@@ -405,6 +407,19 @@ export function createTabEngine(deps) {
       !tab.hasAttribute("zen-empty-tab") &&
       !tab.hasAttribute("zen-glance-tab") &&
       !tab.hasAttribute("glance-id")
+    );
+  }
+
+  function isGlanceParentTab(tab) {
+    return (
+      !isPrivate &&
+      tab?.isConnected &&
+      tab.ownerDocument === document &&
+      !tab.closing &&
+      !!tab.linkedBrowser &&
+      !tab.hasAttribute("zen-empty-tab") &&
+      !tab.hasAttribute("zen-glance-tab") &&
+      tab.hasAttribute("glance-id")
     );
   }
 
@@ -1142,7 +1157,7 @@ export function createTabEngine(deps) {
     const lastAccessed =
       Number.isFinite(tab.lastAccessed) && tab.lastAccessed > 0 ? tab.lastAccessed : now;
 
-    return {
+    return compactEntryIcons({
       id: Services.uuid.generateUUID().toString().slice(1, -1),
       url,
       title: tab.zenStaticLabel || tab.label || url,
@@ -1154,7 +1169,7 @@ export function createTabEngine(deps) {
       archivedAt: now,
       lastAccessed,
       state,
-    };
+    });
   }
 
   // --- Archiving & Restoring -------------------------------------------------
@@ -1633,6 +1648,9 @@ export function createTabEngine(deps) {
     delete state.zenPinnedId;
     delete state.zenLiveFolderItemId;
     delete state.splitViewId;
+    if (typeof state.image === "string" && state.image.startsWith("page-icon:")) {
+      delete state.image;
+    }
     ensureHistory(state, entry.url, entry.title);
 
     const addTab = () =>
@@ -1669,6 +1687,30 @@ export function createTabEngine(deps) {
         workspaces.moveTabToWorkspace(tab, workspaceId);
       }
       SessionStore.setTabState(tab, state);
+      if (
+        !state.image &&
+        isHttpUrl(entry.url) &&
+        typeof window.PlacesUtils?.favicons?.getFaviconForPage === "function"
+      ) {
+        try {
+          const uri = Services.io.newURI(entry.url);
+          window.PlacesUtils.favicons
+            .getFaviconForPage(uri)
+            .then(favicon => {
+              const iconSpec = favicon?.dataURI?.spec;
+              if (
+                iconSpec &&
+                isSafeIcon(iconSpec) &&
+                tab.isConnected &&
+                !tab.closing &&
+                !tab.getAttribute("image")
+              ) {
+                gBrowser.setIcon?.(tab, iconSpec);
+              }
+            })
+            .catch(() => {});
+        } catch {}
+      }
       if (state.pinned && state._zenPinnedInitialState) {
         tab._zenPinnedInitialState = structuredClone(state._zenPinnedInitialState);
       }
@@ -2012,23 +2054,37 @@ export function createTabEngine(deps) {
 
           separator.appendChild(btn);
         }
-        section.setAttribute("zen-tab-archive-has-pending", "true");
-        btn.hidden = false;
-        btn.dataset.workspaceId = wsId;
-        btn.dataset.count = String(count);
-        if (hasUnseen) {
-          btn.setAttribute("has-unseen", "true");
-        } else {
-          btn.removeAttribute("has-unseen");
+        const countStr = String(count);
+        const countChanged = btn.dataset.count !== countStr;
+        if (!section.hasAttribute("zen-tab-archive-has-pending")) {
+          section.setAttribute("zen-tab-archive-has-pending", "true");
         }
-        const countEl = btn.querySelector(".zen-tab-archive-pending-num");
-        if (countEl) {
-          countEl.textContent = String(count);
+        if (btn.hidden) {
+          btn.hidden = false;
         }
-        document.l10n?.setAttributes(btn, "zen-tab-archive-pending-button", { tabCount: count });
+        if (btn.dataset.workspaceId !== wsId) {
+          btn.dataset.workspaceId = wsId;
+        }
+        if (btn.hasAttribute("has-unseen") !== hasUnseen) {
+          if (hasUnseen) {
+            btn.setAttribute("has-unseen", "true");
+          } else {
+            btn.removeAttribute("has-unseen");
+          }
+        }
+        if (countChanged) {
+          btn.dataset.count = countStr;
+          const countEl = btn.querySelector(".zen-tab-archive-pending-num");
+          if (countEl && countEl.textContent !== countStr) {
+            countEl.textContent = countStr;
+          }
+          document.l10n?.setAttributes(btn, "zen-tab-archive-pending-button", { tabCount: count });
+        }
       } else {
-        section.removeAttribute("zen-tab-archive-has-pending");
-        if (btn) {
+        if (section.hasAttribute("zen-tab-archive-has-pending")) {
+          section.removeAttribute("zen-tab-archive-has-pending");
+        }
+        if (btn && !btn.hidden) {
           btn.hidden = true;
           btn.removeAttribute("open");
           btn.removeAttribute("expanded");
@@ -2339,6 +2395,7 @@ export function createTabEngine(deps) {
     saveFailed,
     hidePendingToast,
     canManualArchive,
+    isGlanceParentTab,
     canExcludeTabFromAutoArchive,
     getTabUrlForExclusion,
     syncUrlDomainExclusionItems,

@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 import {
   ARCHIVE_RESTRICT_TOKEN,
@@ -12,6 +13,7 @@ import {
   MIN_ARCHIVE_AFTER_MS,
   MS,
   byArchivedAtDesc,
+  compactEntryIcons,
   computeAutoArchiveRemainingMs,
   countPendingByWorkspace,
   dedupeArchiveEntries,
@@ -291,12 +293,14 @@ async function createStoreHarness(initialPrefs = {}) {
   let failNextWrite = false;
   let topWindow = null;
 
+  const ioCalls = [];
   globalThis.PathUtils = {
     profileDir: tmpDir,
     join: (...parts) => path.join(...parts),
   };
   globalThis.IOUtils = {
-    async readJSON(filePath) {
+    async readJSON(filePath, opts = {}) {
+      ioCalls.push({ op: "readJSON", filePath, decompress: Boolean(opts?.decompress) });
       try {
         return JSON.parse(await fs.readFile(filePath, "utf8"));
       } catch (e) {
@@ -308,7 +312,8 @@ async function createStoreHarness(initialPrefs = {}) {
         throw e;
       }
     },
-    async writeJSON(filePath, data, { tmpPath } = {}) {
+    async writeJSON(filePath, data, { tmpPath, compress } = {}) {
+      ioCalls.push({ op: "writeJSON", filePath, compress: Boolean(compress) });
       if (failNextWrite) {
         failNextWrite = false;
         throw new Error("Simulated disk write failure");
@@ -317,6 +322,17 @@ async function createStoreHarness(initialPrefs = {}) {
       await fs.writeFile(target, JSON.stringify(data), "utf8");
       if (tmpPath) {
         await fs.rename(tmpPath, filePath);
+      }
+    },
+    async remove(filePath, { ignoreAbsent = false } = {}) {
+      ioCalls.push({ op: "remove", filePath });
+      try {
+        await fs.unlink(filePath);
+      } catch (e) {
+        if (ignoreAbsent && e.code === "ENOENT") {
+          return;
+        }
+        throw e;
       }
     },
   };
@@ -429,7 +445,9 @@ async function createStoreHarness(initialPrefs = {}) {
   return {
     TabArchive: mod.TabArchive,
     tmpDir,
-    archivePath: path.join(tmpDir, "zen-tab-archive.json"),
+    archivePath: path.join(tmpDir, "zen-tab-archive.jsonlz4"),
+    legacyArchivePath: path.join(tmpDir, "zen-tab-archive.json"),
+    ioCalls,
     prefs,
     notifications,
     timers,
@@ -954,15 +972,51 @@ test("TabArchive enforces global master switch timer, forced sweep queueing, wor
     assert.equal(calls, 3);
 
     // L10nFileSource registers only real locales with an explicit file index so it
-    // composes cleanly with optional ResourceId fallback in browser.xhtml.
+    // composes cleanly with optional ResourceId fallback in browser.xhtml, and stays
+    // 1:1 with locale folders on disk (following Firefox/Zen BCP-47 locale codes).
+    const localesDir = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "../src/resources/zen-tab-archive/locales"
+    );
+    const dirEntries = await fs.readdir(localesDir, { withFileTypes: true });
+    const diskLocales = [];
+    for (const entry of dirEntries) {
+      if (!entry.isDirectory()) {
+        continue;
+      }
+      assert.match(
+        entry.name,
+        /^[a-z]{2,3}(?:-[A-Z]{2})?$/,
+        `Locale folder "${entry.name}" must use Zen/Firefox BCP-47 format (e.g. en-US, id, pt-BR)`
+      );
+      try {
+        await fs.access(path.join(localesDir, entry.name, "zen-tab-archive.ftl"));
+        diskLocales.push(entry.name);
+      } catch {}
+    }
+    diskLocales.sort();
+
     const l10nSource = h.l10nSources.get("zen-tab-archive");
     assert.ok(l10nSource);
     assert.equal(l10nSource.metaSource, "app");
-    assert.deepEqual(l10nSource.locales, ["en-US"]);
+    assert.deepEqual([...l10nSource.locales].sort(), diskLocales);
     assert.ok(l10nSource.prePath.endsWith("/locales/{locale}/"));
-    assert.deepEqual(l10nSource.index, [
-      `${l10nSource.prePath.replace("{locale}", "en-US")}zen-tab-archive.ftl`,
-    ]);
+    assert.deepEqual(
+      [...l10nSource.index].sort(),
+      diskLocales.map(loc => `${l10nSource.prePath.replace("{locale}", loc)}zen-tab-archive.ftl`)
+    );
+
+    // Timer stays stopped when auto-archive is OFF, retention is "never", and store is clean,
+    // then resumes if retention or auto-archive is re-enabled or a dirty retry is needed.
+    prefs.set("zen.tab-archive.enabled", false);
+    prefs.set("zen.tab-archive.retention", "never");
+    TabArchive.observe(null, "nsPref:changed", "zen.tab-archive.retention");
+    assert.equal(timers[0].callback, null);
+
+    prefs.set("zen.tab-archive.retention", "30d");
+    TabArchive.observe(null, "nsPref:changed", "zen.tab-archive.retention");
+    assert.equal(typeof timers[0].callback, "function");
+    assert.equal(timers[0].delay, 5 * MS.m);
   } finally {
     await h.cleanup();
   }
@@ -2585,5 +2639,92 @@ test("TabArchive resolves _zenContentsVisible synced owners across full sync and
     assert.equal(TabArchive.isSyncedWindow(win1), false);
   } finally {
     await h.cleanup();
+  }
+});
+
+test("TabArchive migrates legacy zen-tab-archive.json to compressed .jsonlz4 and compacts inline http(s) favicons", async () => {
+  // Pure helper compacts base64 data: favicons on http(s) entries while preserving chrome:// icons on about: pages
+  const httpEntry = makeEntry("http-icon", {
+    url: "https://lut.sh/app/",
+    icon: "data:image/png;base64,AAAA",
+    state: {
+      entries: [{ url: "https://lut.sh/app/" }],
+      index: 1,
+      image: "data:image/png;base64,BBBB",
+    },
+  });
+  const compactedHttp = compactEntryIcons(httpEntry);
+  assert.equal(compactedHttp.icon, "");
+  assert.equal("image" in compactedHttp.state, false);
+
+  const aboutEntry = makeEntry("about-icon", {
+    url: "about:config",
+    icon: "chrome://browser/skin/zen-icons/settings.svg",
+    state: {
+      entries: [{ url: "about:config" }],
+      index: 1,
+      image: "chrome://browser/skin/zen-icons/settings.svg",
+    },
+  });
+  const compactedAbout = compactEntryIcons(aboutEntry);
+  assert.equal(compactedAbout.icon, "chrome://browser/skin/zen-icons/settings.svg");
+  assert.equal("image" in compactedAbout.state, false);
+
+  // 1. Clean legacy migration: reads legacy .json, writes compressed .jsonlz4, deletes legacy .json
+  const h = await createStoreHarness();
+  try {
+    const { TabArchive, archivePath, legacyArchivePath, ioCalls } = h;
+    await fs.writeFile(
+      legacyArchivePath,
+      JSON.stringify({ version: 1, entries: [httpEntry, aboutEntry], workspaceSettings: {} }),
+      "utf8"
+    );
+    await TabArchive.load();
+    assert.equal(TabArchive.entries.length, 2);
+    assert.equal(TabArchive.get("http-icon").icon, "");
+    assert.equal("image" in TabArchive.get("http-icon").state, false);
+    assert.equal(
+      TabArchive.get("about-icon").icon,
+      "chrome://browser/skin/zen-icons/settings.svg"
+    );
+
+    // Primary file exists and was written with compress: true; legacy file removed
+    const saved = JSON.parse(await fs.readFile(archivePath, "utf8"));
+    assert.equal(saved.entries.length, 2);
+    assert.equal(
+      ioCalls.some(c => c.op === "writeJSON" && c.filePath === archivePath && c.compress === true),
+      true
+    );
+    assert.equal(
+      ioCalls.some(c => c.op === "readJSON" && c.filePath === archivePath && c.decompress === true),
+      true
+    );
+    await assert.rejects(() => fs.access(legacyArchivePath));
+  } finally {
+    await h.cleanup();
+  }
+
+  // 2. Crash-safe migration: if writing .jsonlz4 fails, legacy .json stays intact until retry succeeds
+  const hFail = await createStoreHarness();
+  try {
+    const { TabArchive, archivePath, legacyArchivePath, setFailNextWrite } = hFail;
+    await fs.writeFile(
+      legacyArchivePath,
+      JSON.stringify({ version: 1, entries: [httpEntry], workspaceSettings: {} }),
+      "utf8"
+    );
+    setFailNextWrite(true);
+    await TabArchive.load();
+    assert.equal(TabArchive.entries.length, 1);
+    // Legacy file MUST still exist on disk after failed migration write
+    await fs.access(legacyArchivePath);
+    await assert.rejects(() => fs.access(archivePath));
+
+    // Next save succeeds -> .jsonlz4 is written and legacy .json is cleaned up
+    await TabArchive.add([makeEntry("after-retry")]);
+    await fs.access(archivePath);
+    await assert.rejects(() => fs.access(legacyArchivePath));
+  } finally {
+    await hFail.cleanup();
   }
 });

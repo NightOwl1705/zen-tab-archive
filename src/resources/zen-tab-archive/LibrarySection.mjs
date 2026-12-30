@@ -1170,6 +1170,22 @@ export function createLibraryController(deps) {
     library.requestUpdate?.();
   }
 
+  // WORKAROUND: Persist "Archived Tabs" as the active Zen Library tab across restarts.
+  //
+  // Upstream Zen keeps <html:zen-library hidden="true"> un-upgraded in browser.xhtml
+  // and lazy-loads ZenLibrary.mjs on first open. When customElements.define("zen-library")
+  // runs, ZenLibrary.constructor() synchronously evaluates `lastTab in this.zenLibrarySections`
+  // (before `whenDefined("zen-library")` can inject our section), falls back to "history",
+  // and overwrites `zen.library.last-tab` via the `activeTab` setter.
+  //
+  // Rather than eager-loading ZenLibrary.mjs at startup or monkey-patching
+  // customElements.define, we track our active state in `zen.tab-archive.library-active`,
+  // keep it synced with `zen.library.last-tab` (ignoring foreign constructor fallback writes
+  // from newly opened windows), and detect explicit Ctrl+H (`Browser:ShowAllHistory` /
+  // `key_gotoHistory`) before upgrade so we never hijack an intentional History open.
+  //
+  // Safe to remove once upstream ZenLibrary.constructor() stops overwriting
+  // `zen.library.last-tab` for unregistered sections or exposes a pre-upgrade section hook.
   let lastTabObserver = null;
   let explicitHistoryCommand = false;
   let preInitCommandListener = null;

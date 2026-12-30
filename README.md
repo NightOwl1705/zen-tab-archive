@@ -70,7 +70,7 @@ Unpinned tabs you haven't touched in 12 hours move to Zen Library with their his
     </td>
     <td width="50%" valign="top">
       <strong>Exclusions and Space rules</strong><br /><br />
-      Skips active, pinned, Essentials, Zen Folders, live folder items, Glance, private windows, blank/new-tab pages, and audio/PiP tabs (by default). Right-click a tab, a Pending Review row, or a Library row to exclude URLs or domains; single-tab exclusions work from tabs and Pending Review. Right-click a Space > Tab Archive for per-Space rules.
+      Skips active, pinned, Essentials, Zen Folders, live folder items, Glance, private windows, blank/new-tab pages, and tabs playing audio (including unmuted videos) or in Picture-in-Picture (by default). Right-click a tab, a Pending Review row, or a Library row to exclude URLs or domains; single-tab exclusions work from tabs and Pending Review. Right-click a Space > Tab Archive for per-Space rules.
     </td>
   </tr>
 </table>
@@ -140,7 +140,7 @@ Separate URL exclusions containing commas with spaces.
 
 ## Data and uninstall
 
-Archived tabs live locally in `zen-tab-archive.json` inside your Zen profile folder (open it from `about:support`). Disabling or uninstalling the mod leaves that file untouched, so you can back it up, delete it, or reinstall later with everything intact. To pause without uninstalling, uncheck "Automatically archive inactive unpinned tabs" in Settings > Sine Mods > Zen Tab Archive.
+Archived tabs live locally in `zen-tab-archive.jsonlz4` inside your Zen profile folder (open it from `about:support`; older `zen-tab-archive.json` files migrate automatically). Disabling or uninstalling the mod leaves that file untouched, so you can back it up, delete it, or reinstall later with everything intact. To pause without uninstalling, uncheck "Automatically archive inactive unpinned tabs" in Settings > Sine Mods > Zen Tab Archive.
 
 <details>
 <summary><strong>Development</strong></summary>
