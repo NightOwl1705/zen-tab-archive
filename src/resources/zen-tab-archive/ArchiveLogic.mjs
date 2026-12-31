@@ -33,7 +33,7 @@ export const SNOOZE_DURATION_PRESETS = Object.freeze(["1h", "3h", "6h", "24h"]);
 export const PENDING_SORT_MODES = Object.freeze(["newest", "oldest", "domain", "title"]);
 
 const DURATION_RE = /^(\d+(?:\.\d+)?)\s*([mhdw])$/i;
-const BLANK_URLS = new Set(["", "about:blank", "about:newtab", "about:home"]);
+const READER_URL_PREFIX = "about:reader?";
 const SAFE_DATA_ICON_RE =
   /^data:image\/(?:png|jpeg|gif|webp|x-icon|vnd\.microsoft\.icon|bmp|avif);base64,[A-Za-z0-9+/=]+$/;
 const SAFE_CHROME_ICON_RE = /^chrome:\/\/(?:browser|global|branding|mozapps)\/[^\s"'<>]+$/;
@@ -810,12 +810,23 @@ export function pruneEntries(entries, retentionMs, now = Date.now()) {
   return { kept, pruned };
 }
 
-/** Returns true for blank/newtab pages that shouldn't clutter the archive on auto-archive. */
+/** Returns true for blank or browser-internal pages that shouldn't be auto-archived. */
 export function isBlankOrInternalUrl(url) {
   if (typeof url !== "string") {
     return true;
   }
-  return BLANK_URLS.has(url.trim().toLowerCase());
+  const normalized = url.trim().toLowerCase();
+  if (!normalized) {
+    return true;
+  }
+  if (normalized.startsWith(READER_URL_PREFIX)) {
+    return false;
+  }
+  return (
+    normalized.startsWith("about:") ||
+    normalized.startsWith("chrome:") ||
+    normalized.startsWith("resource:")
+  );
 }
 
 /**

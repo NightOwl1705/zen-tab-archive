@@ -117,6 +117,7 @@ export function createPendingReviewPanel({ document, window, store, engine }) {
   const selectedTabs = new Set();
   const panelUnseenTabs = new Set();
   const collapsedSpaces = new Set();
+  let lastSectionCount = 0;
 
   const normalizeSort = raw => (PENDING_SORT_MODES.includes(raw) ? raw : "newest");
   let sortMode = normalizeSort(engine.readSortPref());
@@ -481,11 +482,21 @@ export function createPendingReviewPanel({ document, window, store, engine }) {
   });
 
   const markVisiblePendingSeen = () => {
+    const tabs = visibleDescriptors()
+      .map(desc => desc?.tab)
+      .filter(Boolean);
+    if (!tabs.length) {
+      return;
+    }
+    if (typeof engine.markPendingTabsSeen === "function") {
+      engine.markPendingTabsSeen(tabs);
+      return;
+    }
     const seenPendingTabs = engine.getSeenPendingTabs();
     let changed = false;
-    for (const desc of visibleDescriptors()) {
-      if (desc?.tab && !seenPendingTabs.has(desc.tab)) {
-        seenPendingTabs.add(desc.tab);
+    for (const tab of tabs) {
+      if (!seenPendingTabs.has(tab)) {
+        seenPendingTabs.add(tab);
         changed = true;
       }
     }
@@ -495,9 +506,12 @@ export function createPendingReviewPanel({ document, window, store, engine }) {
   };
 
   const captureUnseenForPanel = () => {
-    const seenPendingTabs = engine.getSeenPendingTabs();
+    const isSeen =
+      typeof engine.isTabPendingSeen === "function"
+        ? (tab, lastAccessed) => engine.isTabPendingSeen(tab, lastAccessed)
+        : tab => engine.getSeenPendingTabs().has(tab);
     for (const desc of engine.getPendingDescriptors()) {
-      if (desc?.tab && !seenPendingTabs.has(desc.tab)) {
+      if (desc?.tab && !isSeen(desc.tab, desc.lastAccessed)) {
         panelUnseenTabs.add(desc.tab);
       }
     }
@@ -587,6 +601,8 @@ export function createPendingReviewPanel({ document, window, store, engine }) {
     currentAnchor = null;
     selectedTabs.clear();
     panelUnseenTabs.clear();
+    collapsedSpaces.clear();
+    lastSectionCount = 0;
     lastSelectedKey = null;
     const reopen = pendingPanelReopen;
     pendingPanelReopen = null;
@@ -677,6 +693,7 @@ export function createPendingReviewPanel({ document, window, store, engine }) {
 
     if (scopeMode === "space" && spaceCount === 0 && totalCount > 0) {
       scopeMode = "all";
+      collapsedSpaces.clear();
       markVisiblePendingSeen();
     }
 
@@ -759,7 +776,17 @@ export function createPendingReviewPanel({ document, window, store, engine }) {
             activeWs
           )
         : [{ workspaceId: activeWs, items: sortedGroups, tabCount: shown.length }];
-    const showSpaceHeaders = scopeMode === "all" && spaceSections.length > 1;
+    const showSpaceHeaders =
+      scopeMode === "all" &&
+      (spaceSections.length > 1 ||
+        (spaceSections.length === 1 &&
+          allSpaces.size > 1 &&
+          !!spaceSections[0].workspaceId &&
+          spaceSections[0].workspaceId !== activeWs));
+    if (showSpaceHeaders && spaceSections.length === 1 && lastSectionCount > 1) {
+      collapsedSpaces.clear();
+    }
+    lastSectionCount = showSpaceHeaders ? spaceSections.length : 0;
 
     const getVisibleDisplayGroups = () =>
       spaceSections.flatMap(section =>
@@ -1085,7 +1112,7 @@ export function createPendingReviewPanel({ document, window, store, engine }) {
     const activeWs = engine.getActiveWorkspaceId() || "";
     if (activeWs) {
       const btn = document.querySelector(
-        `.zen-workspace-pinned-tabs-section[zen-workspace-id="${cssEscape(activeWs, window)}"] .zen-tab-archive-pending-button:not([hidden])`
+        `.zen-workspace-pinned-tabs-section[zen-workspace-id="${cssEscape(activeWs, window)}"]:not([zen-library-copy]) .zen-tab-archive-pending-button:not([hidden])`
       );
       if (isVisibleAnchor(btn)) {
         return { btn, wsId: activeWs };

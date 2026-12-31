@@ -558,16 +558,21 @@ menuitem[data-l10n-id="zen-tab-archive-library-clear-matching"] {
 
 /* --- Pending Archive Bucket in Pinned Tabs Separator --------------------- */
 
-.zen-workspace-pinned-tabs-section[hide-separator][zen-tab-archive-has-pending="true"]
+.zen-workspace-pinned-tabs-section:not([zen-library-copy])[hide-separator][zen-tab-archive-has-pending="true"]
   > .pinned-tabs-container-separator {
   height: var(--zen-size-22);
   opacity: 1;
 }
 
 :root:not([zen-sidebar-expanded="true"])
-  .zen-workspace-pinned-tabs-section[zen-tab-archive-has-pending="true"]
+  .zen-workspace-pinned-tabs-section:not([zen-library-copy])[zen-tab-archive-has-pending="true"]
   > .pinned-tabs-container-separator
   > toolbarseparator {
+  display: none;
+}
+
+zen-library .pinned-tabs-container-separator > button.zen-tab-archive-pending-button,
+.pinned-tabs-container-separator[zen-library-copy] > button.zen-tab-archive-pending-button {
   display: none;
 }
 

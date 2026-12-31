@@ -31,6 +31,8 @@ import {
 
 const TAB_EXCLUDED_KEY = "zen-tab-archive-excluded";
 const TAB_SNOOZE_KEY = "zen-tab-archive-snooze-until";
+const TAB_KEPT_AT_KEY = "zen-tab-archive-kept-at";
+const TAB_PENDING_SEEN_KEY = "zen-tab-archive-pending-seen";
 const ZEN_ICONS = "chrome://browser/skin/zen-icons/";
 const XUL_NS = "http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul";
 const HTML_NS = "http://www.w3.org/1999/xhtml";
@@ -124,7 +126,7 @@ export function createTabEngine(deps) {
   const splitGroupKeys = new WeakMap();
   const tabItemKeys = new WeakMap();
   const notifiedPendingTabs = new WeakSet();
-  const seenPendingTabs = new WeakSet();
+  const fallbackPendingSeenAt = new WeakMap();
   let nextSplitGroupKey = 0;
   let nextTabItemKey = 0;
   let pendingDescriptors = [];
@@ -476,7 +478,7 @@ export function createTabEngine(deps) {
 
   function getEffectiveLastAccessed(tab, now) {
     const raw = tab.lastAccessed;
-    const recorded = fallbackAccessTime.get(tab) ?? 0;
+    const recorded = Math.max(fallbackAccessTime.get(tab) ?? 0, getTabKeptAt(tab));
     if (Number.isFinite(raw) && raw > 0) {
       return Math.max(raw, recorded);
     }
@@ -546,6 +548,146 @@ export function createTabEngine(deps) {
     }
   }
 
+  function getTabKeptAt(tab) {
+    if (!tab) {
+      return 0;
+    }
+    try {
+      const raw = SessionStore.getCustomTabValue(tab, TAB_KEPT_AT_KEY);
+      if (!raw) {
+        return 0;
+      }
+      const ts = Number(raw);
+      return Number.isFinite(ts) && ts > 0 ? ts : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  function setTabKeptAt(tab, ts) {
+    if (!tab) {
+      return;
+    }
+    try {
+      if (Number.isFinite(ts) && ts > 0) {
+        SessionStore.setCustomTabValue(tab, TAB_KEPT_AT_KEY, String(Math.round(ts)));
+      } else {
+        SessionStore.deleteCustomTabValue(tab, TAB_KEPT_AT_KEY);
+      }
+    } catch (e) {
+      console.error("Zen Tab Archive: could not update tab kept-at timestamp", e);
+    }
+  }
+
+  function stripTransientExtData(state) {
+    if (!state?.extData || typeof state.extData !== "object") {
+      return;
+    }
+    delete state.extData[TAB_PENDING_SEEN_KEY];
+    delete state.extData[TAB_KEPT_AT_KEY];
+    if (!Object.keys(state.extData).length) {
+      delete state.extData;
+    }
+  }
+
+  function getTabPendingSeenAt(tab) {
+    if (!tab) {
+      return 0;
+    }
+    try {
+      const raw = SessionStore.getCustomTabValue(tab, TAB_PENDING_SEEN_KEY);
+      if (raw) {
+        const ts = Number(raw);
+        return Number.isFinite(ts) && ts > 0 ? ts : 0;
+      }
+      return 0;
+    } catch {
+      return fallbackPendingSeenAt.get(tab) || 0;
+    }
+  }
+
+  function isTabPendingSeen(tab, lastAccessed = null) {
+    if (!tab) {
+      return false;
+    }
+    const seenAt = getTabPendingSeenAt(tab);
+    if (!seenAt) {
+      return false;
+    }
+    const current =
+      Number.isFinite(lastAccessed) && lastAccessed > 0
+        ? Math.round(lastAccessed)
+        : Math.round(getEffectiveLastAccessed(tab, Date.now()));
+    return current > 0 && seenAt >= current;
+  }
+
+  function setTabPendingSeen(tab, seen, lastAccessed = null) {
+    if (!tab) {
+      return false;
+    }
+    if (seen) {
+      const target =
+        Number.isFinite(lastAccessed) && lastAccessed > 0
+          ? Math.round(lastAccessed)
+          : Math.round(getEffectiveLastAccessed(tab, Date.now()));
+      if (!(target > 0)) {
+        return false;
+      }
+      if (getTabPendingSeenAt(tab) >= target) {
+        return false;
+      }
+      try {
+        SessionStore.setCustomTabValue(tab, TAB_PENDING_SEEN_KEY, String(target));
+        fallbackPendingSeenAt.delete(tab);
+      } catch (e) {
+        fallbackPendingSeenAt.set(tab, target);
+        console.error("Zen Tab Archive: could not update tab pending-seen state", e);
+      }
+      return true;
+    }
+    const hadFallback = fallbackPendingSeenAt.delete(tab);
+    let hadStored = false;
+    try {
+      hadStored = !!SessionStore.getCustomTabValue(tab, TAB_PENDING_SEEN_KEY);
+      if (hadStored) {
+        SessionStore.deleteCustomTabValue(tab, TAB_PENDING_SEEN_KEY);
+      }
+    } catch (e) {
+      console.error("Zen Tab Archive: could not clear tab pending-seen state", e);
+    }
+    return hadFallback || hadStored;
+  }
+
+  function markPendingTabsSeen(tabs, { syncUI = true } = {}) {
+    let changed = false;
+    const syncUpdates = [];
+    const now = Date.now();
+    const pendingByTab = new Map(pendingDescriptors.map(desc => [desc.tab, desc]));
+    for (const tab of tabs ?? []) {
+      if (!tab) {
+        continue;
+      }
+      const desc = pendingByTab.get(tab);
+      const seenAt =
+        Number.isFinite(desc?.lastAccessed) && desc.lastAccessed > 0
+          ? Math.round(desc.lastAccessed)
+          : Math.round(getEffectiveLastAccessed(tab, now));
+      if (setTabPendingSeen(tab, true, seenAt)) {
+        changed = true;
+        if (tab.id && !tab.pinned) {
+          syncUpdates.push({ syncId: tab.id, pendingSeenAt: seenAt });
+        }
+      }
+    }
+    if (syncUpdates.length) {
+      store.propagateSyncedTabState?.(window, syncUpdates);
+    }
+    if (changed && syncUI) {
+      syncPendingSeparatorButtons();
+    }
+    return changed;
+  }
+
   function getLiveSplitGroupTabs(tab) {
     if (!tab) {
       return [];
@@ -610,7 +752,7 @@ export function createTabEngine(deps) {
     for (const tab of targets) {
       setTabManuallyExcluded(tab, nextExcluded);
       notifiedPendingTabs.delete(tab);
-      seenPendingTabs.delete(tab);
+      setTabPendingSeen(tab, false);
       if (tab.id) {
         syncUpdates.push({ syncId: tab.id, excluded: nextExcluded, clearPending: true });
       }
@@ -640,7 +782,7 @@ export function createTabEngine(deps) {
     for (const tab of targets) {
       setTabSnoozedUntil(tab, until);
       notifiedPendingTabs.delete(tab);
-      seenPendingTabs.delete(tab);
+      setTabPendingSeen(tab, false);
       if (tab.id) {
         syncUpdates.push({ syncId: tab.id, snoozedUntil: until, clearPending: true });
       }
@@ -667,14 +809,25 @@ export function createTabEngine(deps) {
     const syncUpdates = [];
     for (const tab of targets) {
       const wsId = tab.getAttribute("zen-workspace-id") || getActiveWorkspaceId();
-      const threshold = store.getEffectiveThresholdMs(wsId) ?? store.getThresholdMs();
-      const snoozedUntil = now + threshold;
+      const threshold = store.getEffectiveThresholdMs(wsId);
       fallbackAccessTime.set(tab, now);
-      setTabSnoozedUntil(tab, snoozedUntil);
+      setTabKeptAt(tab, now);
+      let clearedSnooze = false;
+      const snoozed = getTabSnoozedUntil(tab);
+      if (snoozed > 0 && (threshold === null || snoozed <= now + threshold)) {
+        setTabSnoozedUntil(tab, 0);
+        clearedSnooze = true;
+      }
       notifiedPendingTabs.delete(tab);
-      seenPendingTabs.delete(tab);
+      setTabPendingSeen(tab, false);
       if (tab.id) {
-        syncUpdates.push({ syncId: tab.id, lastAccessed: now, snoozedUntil, clearPending: true });
+        syncUpdates.push({
+          syncId: tab.id,
+          lastAccessed: now,
+          keptAt: now,
+          ...(clearedSnooze ? { snoozedUntil: 0 } : {}),
+          clearPending: true,
+        });
       }
     }
     if (syncUpdates.length) {
@@ -903,8 +1056,11 @@ export function createTabEngine(deps) {
     const protectedIds = new Set();
     const lastAccessedBySyncId = [];
     const snoozedUntilBySyncId = [];
+    const keptAtBySyncId = [];
+    const seenPendingBySyncId = [];
     const ownedSyncIds = [];
     const ownerUrlBySyncId = [];
+    const pendingByTab = new Map(pendingDescriptors.map(desc => [desc.tab, desc]));
     const markProtected = tab => {
       if (tab?.id) {
         protectedIds.add(tab.id);
@@ -946,6 +1102,18 @@ export function createTabEngine(deps) {
         if (snoozedUntil > 0) {
           snoozedUntilBySyncId.push([tab.id, snoozedUntil]);
         }
+        const keptAt = getTabKeptAt(tab);
+        if (keptAt > 0) {
+          keptAtBySyncId.push([tab.id, keptAt]);
+        }
+        const pendingDesc = pendingByTab.get(tab);
+        if (pendingDesc) {
+          const seenAt = getTabPendingSeenAt(tab);
+          const pendingLast = Math.round(pendingDesc.lastAccessed || lastAccessed);
+          if (seenAt > 0 && pendingLast > 0 && seenAt >= pendingLast) {
+            seenPendingBySyncId.push([tab.id, seenAt]);
+          }
+        }
         if (tab._zenContentsVisible === true && canManualArchive(tab)) {
           ownedSyncIds.push(tab.id);
           const spec = tab.linkedBrowser?.currentURI?.spec || "";
@@ -963,6 +1131,8 @@ export function createTabEngine(deps) {
       protectedSyncIds: [...protectedIds],
       lastAccessedBySyncId,
       snoozedUntilBySyncId,
+      keptAtBySyncId,
+      seenPendingBySyncId,
       ownedSyncIds,
       ownerUrlBySyncId,
     };
@@ -1014,6 +1184,17 @@ export function createTabEngine(deps) {
           changed = true;
         }
       }
+      if (typeof update.keptAt === "number") {
+        if (update.keptAt === 0) {
+          if (getTabKeptAt(tab) > 0) {
+            setTabKeptAt(tab, 0);
+            changed = true;
+          }
+        } else if (Number.isFinite(update.keptAt) && update.keptAt > getTabKeptAt(tab)) {
+          setTabKeptAt(tab, update.keptAt);
+          changed = true;
+        }
+      }
       if (Number.isFinite(update.lastAccessed) && update.lastAccessed > 0) {
         const prev = fallbackAccessTime.get(tab) || 0;
         if (update.lastAccessed > prev) {
@@ -1023,8 +1204,17 @@ export function createTabEngine(deps) {
       }
       if (update.clearPending) {
         notifiedPendingTabs.delete(tab);
-        seenPendingTabs.delete(tab);
+        setTabPendingSeen(tab, false);
         changed = true;
+      }
+      if (Number.isFinite(update.pendingSeenAt) && update.pendingSeenAt > 0) {
+        if (setTabPendingSeen(tab, true, update.pendingSeenAt)) {
+          changed = true;
+        }
+      } else if (typeof update.pendingSeen === "boolean") {
+        if (setTabPendingSeen(tab, update.pendingSeen)) {
+          changed = true;
+        }
       }
     }
     if (changed && store.shouldAskBeforeArchive()) {
@@ -1131,6 +1321,7 @@ export function createTabEngine(deps) {
     delete state._zenIsActiveTab;
     delete state.zenLiveFolderItemId;
     delete state.splitViewId;
+    stripTransientExtData(state);
     if (tab.group?.hasAttribute("split-view-group")) {
       delete state.groupId;
     }
@@ -1451,7 +1642,7 @@ export function createTabEngine(deps) {
           protectedSyncIds.add(tab.id);
         }
         notifiedPendingTabs.delete(tab);
-        seenPendingTabs.delete(tab);
+        setTabPendingSeen(tab, false);
         const owner = resolveLiveSyncedOwner(tab, resolvedOwnerByTab.get(tab));
         if (owner?.gBrowser && owner.gBrowser !== gBrowser) {
           let batch = remoteCloseByBrowser.get(owner.gBrowser);
@@ -1648,6 +1839,7 @@ export function createTabEngine(deps) {
     delete state.zenPinnedId;
     delete state.zenLiveFolderItemId;
     delete state.splitViewId;
+    stripTransientExtData(state);
     if (typeof state.image === "string" && state.image.startsWith("page-icon:")) {
       delete state.image;
     }
@@ -1938,7 +2130,9 @@ export function createTabEngine(deps) {
     pendingDescriptors = [];
     hidePendingToast();
     pendingPanelController?.close?.();
-    for (const section of document.querySelectorAll?.(".zen-workspace-pinned-tabs-section") ?? []) {
+    for (const section of document.querySelectorAll?.(
+      ".zen-workspace-pinned-tabs-section:not([zen-library-copy])"
+    ) ?? []) {
       section.removeAttribute("zen-tab-archive-has-pending");
       const btn = section.querySelector(".zen-tab-archive-pending-button");
       if (btn) {
@@ -1954,12 +2148,12 @@ export function createTabEngine(deps) {
     const countsBySpace = countPendingByWorkspace(descriptors);
     const unseenSpaces = new Set();
     for (const desc of descriptors) {
-      if (desc?.tab && !seenPendingTabs.has(desc.tab)) {
+      if (desc?.tab && !isTabPendingSeen(desc.tab, desc.lastAccessed)) {
         unseenSpaces.add(desc.workspaceId || "");
       }
     }
     for (const section of document.querySelectorAll?.(
-      ".zen-workspace-pinned-tabs-section[zen-workspace-id]"
+      ".zen-workspace-pinned-tabs-section[zen-workspace-id]:not([zen-library-copy])"
     ) ?? []) {
       const wsId = section.getAttribute("zen-workspace-id") || "";
       const count = countsBySpace.get(wsId) || 0;
@@ -2129,10 +2323,42 @@ export function createTabEngine(deps) {
     });
   }
 
+  function isTabStillTimeDue(tab, now, syncedTabState = null) {
+    if (
+      !tab?.isConnected ||
+      tab.ownerDocument !== document ||
+      tab.closing ||
+      tab.selected ||
+      tab === gBrowser?.selectedTab ||
+      tab.pinned ||
+      tab.hasAttribute("zen-essential") ||
+      tab.group?.isZenFolder ||
+      tab.closest?.("zen-folder") ||
+      tab.hasAttribute("zen-live-folder-item-id") ||
+      isTabManuallyExcluded(tab)
+    ) {
+      return false;
+    }
+    const wsId = tab.getAttribute("zen-workspace-id") || getActiveWorkspaceId();
+    const threshold = store.getEffectiveThresholdMs(wsId);
+    if (typeof threshold !== "number" || !Number.isFinite(threshold) || threshold <= 0) {
+      return false;
+    }
+    const syncedLast = tab.id ? syncedTabState?.lastAccessedBySyncId?.get(tab.id) || 0 : 0;
+    const effectiveLast = Math.max(getEffectiveLastAccessed(tab, now), syncedLast);
+    if (!(effectiveLast > 0)) {
+      return false;
+    }
+    const syncedSnoozed = tab.id ? syncedTabState?.snoozedUntilBySyncId?.get(tab.id) || 0 : 0;
+    const snoozedUntil = Math.max(getTabSnoozedUntil(tab), syncedSnoozed);
+    return now >= Math.max(effectiveLast + threshold, snoozedUntil);
+  }
+
   function refreshPendingBucket({
     notifyNew = false,
     candidates = null,
     markAllSeen = false,
+    syncedTabState = undefined,
   } = {}) {
     if (isTornDown() || isPrivate) {
       return [];
@@ -2142,20 +2368,56 @@ export function createTabEngine(deps) {
       return [];
     }
 
-    const next = candidates ?? computePendingCandidates();
+    const now = Date.now();
+    const resolvedSyncedState =
+      syncedTabState !== undefined
+        ? syncedTabState
+        : store.getSyncedTabState?.(window, { skipAudible: store.shouldSkipAudible() }) ?? null;
+
+    // Mirror newer keptAt timestamps from peer synced windows so a late-registered
+    // window persists them before the peer window closes.
+    const syncedKeptAt = resolvedSyncedState?.keptAtBySyncId;
+    if (syncedKeptAt?.size) {
+      for (const tab of allWindowTabs()) {
+        if (!tab?.id || tab.pinned) {
+          continue;
+        }
+        const remoteKept = syncedKeptAt.get(tab.id) || 0;
+        if (remoteKept > getTabKeptAt(tab) && remoteKept > (tab.lastAccessed || 0)) {
+          setTabKeptAt(tab, remoteKept);
+        }
+      }
+    }
+
+    const next =
+      candidates ?? computePendingCandidates({ now, syncedTabState: resolvedSyncedState });
     const nextTabSet = new Set(next.map(desc => desc.tab));
     for (const prev of pendingDescriptors) {
-      if (!nextTabSet.has(prev.tab)) {
+      if (!nextTabSet.has(prev.tab) && !isTabStillTimeDue(prev.tab, now, resolvedSyncedState)) {
         notifiedPendingTabs.delete(prev.tab);
-        seenPendingTabs.delete(prev.tab);
+        setTabPendingSeen(prev.tab, false);
       }
     }
     pendingDescriptors = next;
 
-    if (markAllSeen) {
+    const syncedSeenBySyncId = resolvedSyncedState?.seenPendingBySyncId;
+    if (syncedSeenBySyncId?.size) {
       for (const desc of pendingDescriptors) {
-        seenPendingTabs.add(desc.tab);
+        if (!desc?.tab?.id) {
+          continue;
+        }
+        const remoteSeenAt = syncedSeenBySyncId.get(desc.tab.id) || 0;
+        if (remoteSeenAt > 0 && remoteSeenAt >= Math.round(desc.lastAccessed || 0)) {
+          setTabPendingSeen(desc.tab, true, remoteSeenAt);
+        }
       }
+    }
+
+    if (markAllSeen) {
+      markPendingTabsSeen(
+        pendingDescriptors.map(desc => desc.tab),
+        { syncUI: false }
+      );
     }
 
     syncPendingSeparatorButtons(pendingDescriptors);
@@ -2258,7 +2520,11 @@ export function createTabEngine(deps) {
       syncedTabState: resolvedSyncedState,
     });
     if (askBeforeArchive) {
-      refreshPendingBucket({ notifyNew: showToast, candidates });
+      refreshPendingBucket({
+        notifyNew: showToast,
+        candidates,
+        syncedTabState: resolvedSyncedState,
+      });
       return [];
     }
     if (!store.shouldAskBeforeArchive() && pendingDescriptors.length) {
@@ -2307,29 +2573,31 @@ export function createTabEngine(deps) {
   }
 
   function touchTabActivity(tab) {
-    if (tab?.localName !== "tab") {
+    if (isTornDown() || tab?.localName !== "tab") {
       return;
     }
     const now = Date.now();
     fallbackAccessTime.set(tab, now);
-    let clearedSnooze = false;
+    if (getTabKeptAt(tab) > 0) {
+      setTabKeptAt(tab, 0);
+    }
     const snoozed = getTabSnoozedUntil(tab);
     if (snoozed > 0) {
       const wsId = tab.getAttribute("zen-workspace-id") || getActiveWorkspaceId();
       const threshold = store.getEffectiveThresholdMs(wsId);
       if (threshold === null || snoozed <= now + threshold) {
         setTabSnoozedUntil(tab, 0);
-        clearedSnooze = true;
       }
     }
     notifiedPendingTabs.delete(tab);
-    seenPendingTabs.delete(tab);
+    setTabPendingSeen(tab, false);
     if (tab.id && !tab.pinned) {
       store.propagateSyncedTabState?.(window, [
         {
           syncId: tab.id,
           lastAccessed: now,
-          ...(clearedSnooze ? { snoozedUntil: 0 } : {}),
+          keptAt: 0,
+          snoozedUntil: 0,
           clearPending: true,
         },
       ]);
@@ -2340,11 +2608,11 @@ export function createTabEngine(deps) {
   }
 
   function clearTabPendingTracking(tab) {
-    if (tab?.localName !== "tab") {
+    if (isTornDown() || tab?.localName !== "tab") {
       return;
     }
     notifiedPendingTabs.delete(tab);
-    seenPendingTabs.delete(tab);
+    setTabPendingSeen(tab, false);
     if (store.shouldAskBeforeArchive()) {
       schedulePendingBucketRefresh();
     }
@@ -2426,7 +2694,13 @@ export function createTabEngine(deps) {
     getLastArchivedForActiveSpace,
     reopenLastArchivedTab,
     getPendingDescriptors: () => pendingDescriptors,
-    getSeenPendingTabs: () => seenPendingTabs,
+    getSeenPendingTabs: () => ({
+      has: tab => isTabPendingSeen(tab),
+      add: tab => setTabPendingSeen(tab, true),
+      delete: tab => setTabPendingSeen(tab, false),
+    }),
+    isTabPendingSeen,
+    markPendingTabsSeen,
     syncPendingSeparatorButtons,
     clearPendingBucketUI,
     refreshPendingBucket,

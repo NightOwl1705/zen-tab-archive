@@ -66,11 +66,11 @@ Unpinned tabs you haven't touched in 12 hours move to Zen Library with their his
   <tr>
     <td width="50%" valign="top">
       <strong>Ask before archiving</strong><br /><br />
-      Off by default. When enabled, due tabs wait behind a small count button on the pinned-tabs separator (hover shows text like <code>3 to archive</code>). A quiet-on-startup dot marks newly added tabs, and each new batch shows Review, Delay 1h, and Keep. With Ask mode off, you get an Undo popup after archiving instead.
+      Off by default. When enabled, due tabs wait behind a small count button on the pinned-tabs separator (hover shows text like <code>3 to archive</code>). A dot marks unreviewed tabs across sessions, and each new batch shows Review, Delay 1h, and Keep. With Ask mode off, you get an Undo popup after archiving instead.
     </td>
     <td width="50%" valign="top">
       <strong>Exclusions and Space rules</strong><br /><br />
-      Skips active, pinned, Essentials, Zen Folders, live folder items, Glance, private windows, blank/new-tab pages, and tabs playing audio (including unmuted videos) or in Picture-in-Picture (by default). Right-click a tab, a Pending Review row, or a Library row to exclude URLs or domains; single-tab exclusions work from tabs and Pending Review. Right-click a Space > Tab Archive for per-Space rules.
+      Skips active, pinned, Essentials, Zen Folders, live folder items, Glance, private windows, blank and browser-internal pages (<code>about:*</code> except Reader View, <code>chrome:*</code>, <code>resource:*</code>), and tabs playing audio (including unmuted videos) or in Picture-in-Picture (by default). Right-click a tab, a Pending Review row, or a Library row to exclude URLs or domains; single-tab exclusions work from tabs and Pending Review. Right-click a Space > Tab Archive for per-Space rules.
     </td>
   </tr>
 </table>

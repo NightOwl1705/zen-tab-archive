@@ -359,6 +359,20 @@ function createHarness({ descriptors, spaces, activeWorkspaceId = "ws-a", archiv
   const engine = {
     getPendingDescriptors: () => pending,
     getSeenPendingTabs: () => seen,
+    isTabPendingSeen: tab => seen.has(tab),
+    markPendingTabsSeen: tabs => {
+      let changed = false;
+      for (const tab of tabs ?? []) {
+        if (tab && !seen.has(tab)) {
+          seen.add(tab);
+          changed = true;
+        }
+      }
+      if (changed) {
+        syncButtonsCount++;
+      }
+      return changed;
+    },
     syncPendingSeparatorButtons: () => {
       syncButtonsCount++;
     },
@@ -527,6 +541,63 @@ test("PendingReviewPanel auto-switch from space to all marks newly revealed tabs
 
   assert.equal(h.seen.has(tB), true);
   assert.ok(h.getSyncButtonsCount() >= 2);
+  // Remaining entry belongs to Space B (not active Space A), so Space B header stays visible.
+  const spaceHeaders = h.document.querySelectorAll(".zen-tab-archive-pending-space-header");
+  assert.equal(spaceHeaders.length, 1);
+  assert.equal(
+    h.document.querySelector(".zen-tab-archive-pending-space-name")?.textContent,
+    "Space B"
+  );
+  // Inline subtitle space tag is not duplicated when the section header is shown.
+  assert.equal(h.document.querySelector(".zen-tab-archive-pending-space"), null);
+});
+
+test("PendingReviewPanel auto-expands lone non-active Space when shrinking from All Spaces or reopening", () => {
+  const tA = makeTab("tA", "Space A tab", "https://a.example", "ws-a");
+  const tB = makeTab("tB", "Space B tab", "https://b.example", "ws-b");
+  const h = createHarness({
+    spaces: [
+      { uuid: "ws-a", name: "Space A" },
+      { uuid: "ws-b", name: "Space B" },
+    ],
+    descriptors: [
+      { id: "tA", tab: tA, workspaceId: "ws-a", url: tA.url, title: tA.label, lastAccessed: 1000, splitGroupId: null },
+      { id: "tB", tab: tB, workspaceId: "ws-b", url: tB.url, title: tB.label, lastAccessed: 2000, splitGroupId: null },
+    ],
+  });
+
+  // Open in Space A, switch to All Spaces, collapse Space B, then clear Space A.
+  h.controller.toggle(h.anchorA, "ws-a");
+  const scopeBtns = h.document.querySelectorAll(".zen-tab-archive-pending-scope-btn");
+  scopeBtns[1].dispatchEvent({ type: "click", bubbles: true });
+
+  const headers = h.document.querySelectorAll(".zen-tab-archive-pending-space-header");
+  assert.equal(headers.length, 2);
+  headers[1].dispatchEvent({ type: "click", bubbles: true });
+  assert.equal(
+    h.document.querySelectorAll(".zen-tab-archive-pending-space-group")[1].classList.contains("collapsed"),
+    true
+  );
+
+  // Keep tA -> Space B becomes the lone remaining non-active Space and must auto-expand.
+  const keepBtn = h.document.querySelector(".zen-tab-archive-pending-icon-btn");
+  keepBtn.dispatchEvent({ type: "click", bubbles: true });
+  const remainingGroups = h.document.querySelectorAll(".zen-tab-archive-pending-space-group");
+  assert.equal(remainingGroups.length, 1);
+  assert.equal(remainingGroups[0].classList.contains("collapsed"), false);
+
+  // Collapse lone Space B manually, close panel, reopen -> must reopen expanded.
+  h.document.querySelector(".zen-tab-archive-pending-space-header").dispatchEvent({
+    type: "click",
+    bubbles: true,
+  });
+  assert.equal(remainingGroups[0].classList.contains("collapsed"), true);
+  h.controller.close();
+  h.controller.toggle(h.anchorA, "ws-a");
+  assert.equal(
+    h.document.querySelector(".zen-tab-archive-pending-space-group").classList.contains("collapsed"),
+    false
+  );
 });
 
 test("PendingReviewPanel queues rowMenu and panel reopen cleanly across async popuphidden", async () => {

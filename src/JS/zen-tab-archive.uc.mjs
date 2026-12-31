@@ -339,8 +339,8 @@ if (!isUnsupportedWindow) {
     });
     TabArchive.startupDone();
     if (TabArchive.isAutoArchiveEnabled() && TabArchive.shouldAskBeforeArchive()) {
-      // Stay calm on startup: pre-existing pending tabs don't light up the new-item dot.
-      engine.refreshPendingBucket({ notifyNew: false, markAllSeen: true });
+      // Keep startup quiet (no toast), while preserving unseen pending dot state across sessions.
+      engine.refreshPendingBucket({ notifyNew: false });
     }
   }
 

@@ -152,13 +152,20 @@ test("pruneEntries respects retention duration and never mode", () => {
   assert.equal(neverPruned.pruned.length, 0);
 });
 
-test("isBlankOrInternalUrl identifies empty/newtab pages", () => {
+test("isBlankOrInternalUrl identifies empty and browser-internal pages while allowing Reader View", () => {
   assert.equal(isBlankOrInternalUrl(""), true);
   assert.equal(isBlankOrInternalUrl("about:blank"), true);
   assert.equal(isBlankOrInternalUrl("about:newtab"), true);
   assert.equal(isBlankOrInternalUrl("about:home"), true);
+  assert.equal(isBlankOrInternalUrl("about:config"), true);
+  assert.equal(isBlankOrInternalUrl("about:preferences#privacy"), true);
+  assert.equal(isBlankOrInternalUrl("about:addons"), true);
+  assert.equal(isBlankOrInternalUrl("about:profiles"), true);
+  assert.equal(isBlankOrInternalUrl("about:logins"), true);
+  assert.equal(isBlankOrInternalUrl("chrome://browser/content/browser.xhtml"), true);
+  assert.equal(isBlankOrInternalUrl("resource://gre/modules/AppConstants.sys.mjs"), true);
+  assert.equal(isBlankOrInternalUrl("about:reader?url=https%3A%2F%2Fzen-browser.app%2Fblog"), false);
   assert.equal(isBlankOrInternalUrl("https://zen-browser.app"), false);
-  assert.equal(isBlankOrInternalUrl("about:config"), false);
 });
 
 function makeTabDesc(overrides = {}) {

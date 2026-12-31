@@ -288,6 +288,8 @@ function createTabEngineHarness({
     tabs,
     makeTab,
     tabStates,
+    SessionStore,
+    Services,
     removedTabs,
     addedEntries,
     splitCalls,
@@ -892,4 +894,408 @@ test("TabEngine reads and archives from _zenContentsVisible owner tab and defers
   ]);
   hOwner.window.gBrowser.removeTabs = origOwnerRemove;
   hShell.window.gBrowser.removeTabs = origShellRemove;
+});
+
+test("TabEngine persists pending unseen dot across sessions and synced windows", async () => {
+  const now = Date.now();
+  const h1 = createTabEngineHarness();
+  const h2 = createTabEngineHarness();
+  h1.store.shouldAskBeforeArchive = () => true;
+  h2.store.shouldAskBeforeArchive = () => true;
+
+  // Wire minimal separator button DOM in both windows to inspect `has-unseen`.
+  const wirePendingButtons = harness => {
+    const sections = new Map();
+    for (const wsId of ["ws-a", "ws-b"]) {
+      const btnAttrs = new Map();
+      const btn = {
+        hidden: true,
+        dataset: {},
+        isConnected: true,
+        getAttribute: k => (btnAttrs.has(k) ? btnAttrs.get(k) : null),
+        setAttribute: (k, v) => btnAttrs.set(k, String(v)),
+        hasAttribute: k => btnAttrs.has(k),
+        removeAttribute: k => btnAttrs.delete(k),
+        querySelector: () => null,
+      };
+      const secAttrs = new Map([["zen-workspace-id", wsId]]);
+      const section = {
+        getAttribute: k => (secAttrs.has(k) ? secAttrs.get(k) : null),
+        setAttribute: (k, v) => secAttrs.set(k, String(v)),
+        hasAttribute: k => secAttrs.has(k),
+        removeAttribute: k => secAttrs.delete(k),
+        querySelector: sel =>
+          sel === ".pinned-tabs-container-separator"
+            ? { querySelector: () => btn }
+            : sel === ".zen-tab-archive-pending-button"
+              ? btn
+              : null,
+        _btn: btn,
+      };
+      sections.set(wsId, section);
+    }
+    harness.document.querySelectorAll = sel =>
+      sel.includes("zen-workspace-pinned-tabs-section") ? [...sections.values()] : [];
+    return sections;
+  };
+
+  const sec1 = wirePendingButtons(h1);
+  const sec2 = wirePendingButtons(h2);
+
+  // Wire synced state propagation between h1 and h2.
+  const syncedUpdates = [];
+  h1.store.propagateSyncedTabState = (_win, updates) => {
+    syncedUpdates.push(...updates);
+    h2.engine.applySyncedTabState(updates);
+  };
+  h2.store.getSyncedTabState = () => {
+    const snap = h1.engine.getSyncedTabStates();
+    return {
+      protectedSyncIds: new Set(snap.protectedSyncIds),
+      lastAccessedBySyncId: new Map(snap.lastAccessedBySyncId),
+      snoozedUntilBySyncId: new Map(snap.snoozedUntilBySyncId),
+      keptAtBySyncId: new Map(snap.keptAtBySyncId),
+      seenPendingBySyncId: new Map(snap.seenPendingBySyncId),
+      ownedByOtherSyncIds: new Set(snap.ownedSyncIds),
+      ownerUrlBySyncId: new Map(snap.ownerUrlBySyncId),
+    };
+  };
+
+  const tabUnseen = h1.makeTab({
+    id: "sync-unseen",
+    url: "https://unseen.example",
+    workspaceId: "ws-a",
+    lastAccessed: now - 20 * MS.h,
+  });
+  const tabSeen = h1.makeTab({
+    id: "sync-seen",
+    url: "https://seen.example",
+    workspaceId: "ws-b",
+    lastAccessed: now - 20 * MS.h,
+  });
+  h1.tabs.push(tabUnseen, tabSeen);
+
+  // Initial refresh without markAllSeen lights up dot on both spaces.
+  h1.engine.refreshPendingBucket({ notifyNew: false });
+  assert.equal(sec1.get("ws-a")._btn.getAttribute("has-unseen"), "true");
+  assert.equal(sec1.get("ws-b")._btn.getAttribute("has-unseen"), "true");
+
+  // Marking ws-b tab as seen persists effectiveLastAccessed to SessionStore and clears only ws-b dot.
+  const expectedSeenAt = String(Math.round(now - 20 * MS.h));
+  assert.equal(h1.engine.markPendingTabsSeen([tabSeen]), true);
+  assert.equal(
+    h1.SessionStore.getCustomTabValue(tabSeen, "zen-tab-archive-pending-seen"),
+    expectedSeenAt
+  );
+  assert.equal(h1.SessionStore.getCustomTabValue(tabUnseen, "zen-tab-archive-pending-seen"), "");
+  assert.equal(sec1.get("ws-a")._btn.getAttribute("has-unseen"), "true");
+  assert.equal(sec1.get("ws-b")._btn.hasAttribute("has-unseen"), false);
+  assert.equal(
+    syncedUpdates.some(u => u.syncId === "sync-seen" && u.pendingSeenAt === Number(expectedSeenAt)),
+    true
+  );
+
+  // Temporary non-activity suppression (e.g. 1s audio chime) must NOT clear persisted pending-seen.
+  tabSeen.soundPlaying = true;
+  h1.engine.refreshPendingBucket({ notifyNew: false });
+  assert.equal(
+    h1.SessionStore.getCustomTabValue(tabSeen, "zen-tab-archive-pending-seen"),
+    expectedSeenAt
+  );
+  tabSeen.soundPlaying = false;
+  h1.engine.refreshPendingBucket({ notifyNew: false });
+  assert.equal(sec1.get("ws-b")._btn.hasAttribute("has-unseen"), false);
+
+  // Newly opened synced window mirrors seenPendingBySyncId from h1 so ws-b stays off while ws-a stays on.
+  const tabUnseenW2 = h2.makeTab({
+    id: "sync-unseen",
+    url: "https://unseen.example",
+    workspaceId: "ws-a",
+    lastAccessed: now - 20 * MS.h,
+  });
+  const tabSeenW2 = h2.makeTab({
+    id: "sync-seen",
+    url: "https://seen.example",
+    workspaceId: "ws-b",
+    lastAccessed: now - 20 * MS.h,
+  });
+  h2.tabs.push(tabUnseenW2, tabSeenW2);
+  h2.engine.refreshPendingBucket({ notifyNew: false });
+  assert.equal(sec2.get("ws-a")._btn.getAttribute("has-unseen"), "true");
+  assert.equal(sec2.get("ws-b")._btn.hasAttribute("has-unseen"), false);
+  assert.equal(
+    h2.SessionStore.getCustomTabValue(tabSeenW2, "zen-tab-archive-pending-seen"),
+    expectedSeenAt
+  );
+
+  // External SessionStore custom-value wipe (e.g. ZenSessionManager.#refreshRestoredTabsState)
+  // is reflected immediately without stale WeakSet drift and can be re-persisted.
+  h2.SessionStore.deleteCustomTabValue(tabSeenW2, "zen-tab-archive-pending-seen");
+  assert.equal(h2.engine.isTabPendingSeen(tabSeenW2), false);
+  assert.equal(h2.engine.markPendingTabsSeen([tabSeenW2]), true);
+  assert.equal(
+    h2.SessionStore.getCustomTabValue(tabSeenW2, "zen-tab-archive-pending-seen"),
+    expectedSeenAt
+  );
+
+  // Teardown/window-closing events must NOT wipe persisted pending-seen state.
+  h1.setTornDown(true);
+  h1.engine.touchTabActivity(tabSeen);
+  h1.engine.clearTabPendingTracking(tabSeen);
+  assert.equal(
+    h1.SessionStore.getCustomTabValue(tabSeen, "zen-tab-archive-pending-seen"),
+    expectedSeenAt
+  );
+
+  // Simulate session restart: fresh TabEngine over the same tabs + SessionStore custom values.
+  const hRestart = createTabEngineHarness();
+  hRestart.store.shouldAskBeforeArchive = () => true;
+  const secRestart = wirePendingButtons(hRestart);
+  const restartUnseen = hRestart.makeTab({
+    id: "sync-unseen",
+    url: "https://unseen.example",
+    workspaceId: "ws-a",
+    lastAccessed: now - 20 * MS.h,
+  });
+  const restartSeen = hRestart.makeTab({
+    id: "sync-seen",
+    url: "https://seen.example",
+    workspaceId: "ws-b",
+    lastAccessed: now - 20 * MS.h,
+  });
+  // Stale seen timestamp from an older idle cycle (e.g. duplicated tab or pre-init TabSelect)
+  // must NOT suppress the unseen dot for a newer lastAccessed cycle.
+  const restartStaleSeen = hRestart.makeTab({
+    id: "sync-stale",
+    url: "https://stale.example",
+    workspaceId: "ws-a",
+    lastAccessed: now - 15 * MS.h,
+  });
+  hRestart.SessionStore.setCustomTabValue(restartSeen, "zen-tab-archive-pending-seen", expectedSeenAt);
+  hRestart.SessionStore.setCustomTabValue(
+    restartStaleSeen,
+    "zen-tab-archive-pending-seen",
+    String(Math.round(now - 30 * MS.h))
+  );
+  hRestart.tabs.push(restartUnseen, restartSeen, restartStaleSeen);
+  hRestart.engine.refreshPendingBucket({ notifyNew: false });
+  assert.equal(secRestart.get("ws-a")._btn.getAttribute("has-unseen"), "true");
+  assert.equal(secRestart.get("ws-b")._btn.hasAttribute("has-unseen"), false);
+  assert.equal(hRestart.engine.isTabPendingSeen(restartStaleSeen), false);
+
+  // Increasing threshold so tab is no longer time-due clears persisted pending-seen.
+  hRestart.store.getEffectiveThresholdMs = () => 48 * MS.h;
+  hRestart.engine.refreshPendingBucket({ notifyNew: false });
+  assert.equal(
+    hRestart.SessionStore.getCustomTabValue(restartSeen, "zen-tab-archive-pending-seen"),
+    ""
+  );
+  hRestart.store.getEffectiveThresholdMs = () => 12 * MS.h;
+  hRestart.SessionStore.setCustomTabValue(restartSeen, "zen-tab-archive-pending-seen", expectedSeenAt);
+
+  // User interaction clears persisted seen flag so future re-pending shows dot again.
+  hRestart.engine.touchTabActivity(restartSeen);
+  assert.equal(
+    hRestart.SessionStore.getCustomTabValue(restartSeen, "zen-tab-archive-pending-seen"),
+    ""
+  );
+
+  // Archiving and restoring strips zen-tab-archive-pending-seen from state.extData.
+  const tabWithExt = hRestart.makeTab({
+    id: "sync-ext",
+    url: "https://ext.example",
+    workspaceId: "ws-a",
+    lastAccessed: now - 20 * MS.h,
+    extraState: {
+      extData: {
+        "zen-tab-archive-pending-seen": "1",
+        "other-ext": "keep",
+      },
+    },
+  });
+  hRestart.tabs.push(tabWithExt);
+  const archived = await hRestart.engine.archiveTabs([tabWithExt], {
+    reason: "manual",
+    showToast: false,
+  });
+  assert.equal(archived.length, 1);
+  assert.equal(archived[0].state.extData["zen-tab-archive-pending-seen"], undefined);
+  assert.equal(archived[0].state.extData["other-ext"], "keep");
+
+  // Also strip legacy extData flag on restore.
+  const restored = await hRestart.engine.restoreEntries(
+    [
+      {
+        id: "legacy-seen-entry",
+        url: "https://legacy-seen.example",
+        title: "Legacy Seen",
+        workspaceId: "ws-a",
+        state: {
+          entries: [{ url: "https://legacy-seen.example", title: "Legacy Seen" }],
+          index: 1,
+          extData: { "zen-tab-archive-pending-seen": "1" },
+        },
+      },
+    ],
+    { select: false }
+  );
+  assert.equal(restored.length, 1);
+  const restoredTab = hRestart.tabs.at(-1);
+  assert.equal(hRestart.tabStates.get(restoredTab).extData, undefined);
+});
+
+test("TabEngine keepTabsOpen persists kept-at timestamp dynamically across threshold changes and restarts", async () => {
+  const now = Date.now();
+  let currentThreshold = 24 * MS.h;
+  const h1 = createTabEngineHarness();
+  const h2 = createTabEngineHarness();
+  h1.store.getThresholdMs = () => currentThreshold;
+  h1.store.getEffectiveThresholdMs = () => currentThreshold;
+  h2.store.getThresholdMs = () => currentThreshold;
+  h2.store.getEffectiveThresholdMs = () => currentThreshold;
+  h1.store.propagateSyncedTabState = (_win, updates) => h2.engine.applySyncedTabState(updates);
+
+  const oldLastAccessed = now - 48 * MS.h;
+  const t1 = h1.makeTab({
+    id: "sync-keep",
+    url: "https://keep.example",
+    lastAccessed: oldLastAccessed,
+  });
+  const t2 = h2.makeTab({
+    id: "sync-keep",
+    url: "https://keep.example",
+    lastAccessed: oldLastAccessed,
+  });
+  h1.tabs.push(t1);
+  h2.tabs.push(t2);
+
+  // 1. Keep Open records kept-at (not snooze-until), does not mutate tab.lastAccessed, and syncs to h2.
+  assert.equal(h1.engine.keepTabsOpen([t1]), 1);
+  const keptAt = Number(h1.SessionStore.getCustomTabValue(t1, "zen-tab-archive-kept-at"));
+  assert.ok(Number.isFinite(keptAt) && keptAt >= now);
+  assert.equal(h1.SessionStore.getCustomTabValue(t1, "zen-tab-archive-snooze-until"), "");
+  assert.equal(t1.lastAccessed, oldLastAccessed);
+  assert.equal(
+    Number(h2.SessionStore.getCustomTabValue(t2, "zen-tab-archive-kept-at")),
+    keptAt
+  );
+
+  // 2. Shrinking threshold (24h -> 1h) dynamically updates remaining time to ~1h instead of staying locked at 24h.
+  currentThreshold = 1 * MS.h;
+  const remainingAfterShrink = h1.engine.getTabAutoArchiveRemainingMs(t1);
+  assert.ok(remainingAfterShrink > 0 && remainingAfterShrink <= 1 * MS.h);
+
+  // 3. Simulating restart with keptAt persisted 2h ago and threshold lengthened to 24h keeps tab safe for ~22h.
+  const hRestart = createTabEngineHarness();
+  let restartThreshold = 24 * MS.h;
+  hRestart.store.getThresholdMs = () => restartThreshold;
+  hRestart.store.getEffectiveThresholdMs = () => restartThreshold;
+  const tRestart = hRestart.makeTab({
+    id: "sync-keep",
+    url: "https://keep.example",
+    lastAccessed: now - 72 * MS.h,
+  });
+  hRestart.SessionStore.setCustomTabValue(tRestart, "zen-tab-archive-kept-at", String(now - 2 * MS.h));
+  hRestart.tabs.push(tRestart);
+  const remainingAfterRestart = hRestart.engine.getTabAutoArchiveRemainingMs(tRestart);
+  assert.ok(remainingAfterRestart > 21 * MS.h && remainingAfterRestart <= 22 * MS.h + 5000);
+
+  // And if threshold shrinks to 1h after restart, the tab kept 2h ago is immediately due.
+  restartThreshold = 1 * MS.h;
+  assert.equal(hRestart.engine.getTabAutoArchiveRemainingMs(tRestart), 0);
+
+  // 4. Explicit Delay (snoozeTabs) stays fixed at 3d even when threshold shrinks to 1h,
+  //    and keepTabsOpen preserves a longer explicit Delay while clearing a shorter one.
+  const tDelay = h1.makeTab({
+    id: "sync-delay",
+    url: "https://delay.example",
+    lastAccessed: oldLastAccessed,
+  });
+  h1.tabs.push(tDelay);
+  assert.equal(h1.engine.snoozeTabs([tDelay], 3 * MS.d), 1);
+  currentThreshold = 1 * MS.h;
+  assert.equal(h1.engine.keepTabsOpen([tDelay]), 1);
+  assert.ok(Number(h1.SessionStore.getCustomTabValue(tDelay, "zen-tab-archive-snooze-until")) > now + 2 * MS.d);
+
+  const tShortSnooze = h1.makeTab({
+    id: "sync-short-snooze",
+    url: "https://short-snooze.example",
+    lastAccessed: oldLastAccessed,
+  });
+  h1.tabs.push(tShortSnooze);
+  currentThreshold = 12 * MS.h;
+  assert.equal(h1.engine.snoozeTabs([tShortSnooze], 1 * MS.h), 1);
+  assert.equal(h1.engine.keepTabsOpen([tShortSnooze]), 1);
+  assert.equal(h1.SessionStore.getCustomTabValue(tShortSnooze, "zen-tab-archive-snooze-until"), "");
+
+  // 5. Late-registered synced window mirrors keptAtBySyncId into its own SessionStore,
+  //    and touchTabActivity clears kept-at on peers even when local window lacked kept-at.
+  const hLate = createTabEngineHarness();
+  hLate.store.shouldAskBeforeArchive = () => true;
+  hLate.store.getSyncedTabState = () => {
+    const snap = h1.engine.getSyncedTabStates();
+    return {
+      protectedSyncIds: new Set(snap.protectedSyncIds),
+      lastAccessedBySyncId: new Map(snap.lastAccessedBySyncId),
+      snoozedUntilBySyncId: new Map(snap.snoozedUntilBySyncId),
+      keptAtBySyncId: new Map(snap.keptAtBySyncId),
+      seenPendingBySyncId: new Map(snap.seenPendingBySyncId),
+      ownedByOtherSyncIds: new Set(snap.ownedSyncIds),
+      ownerUrlBySyncId: new Map(snap.ownerUrlBySyncId),
+    };
+  };
+  const tLate = hLate.makeTab({
+    id: "sync-keep",
+    url: "https://keep.example",
+    lastAccessed: oldLastAccessed,
+  });
+  hLate.tabs.push(tLate);
+  hLate.engine.refreshPendingBucket({ notifyNew: false });
+  assert.equal(Number(hLate.SessionStore.getCustomTabValue(tLate, "zen-tab-archive-kept-at")), keptAt);
+
+  // Clear local kept-at on h1 without touching h2, then touchTabActivity on h1 must still clear h2.
+  h1.SessionStore.deleteCustomTabValue(t1, "zen-tab-archive-kept-at");
+  h1.engine.touchTabActivity(t1);
+  assert.equal(h1.SessionStore.getCustomTabValue(t1, "zen-tab-archive-kept-at"), "");
+  assert.equal(h2.SessionStore.getCustomTabValue(t2, "zen-tab-archive-kept-at"), "");
+
+  // 6. Archiving and restoring strips zen-tab-archive-kept-at from state.extData.
+  const tExt = hRestart.makeTab({
+    id: "sync-kept-ext",
+    url: "https://kept-ext.example",
+    lastAccessed: oldLastAccessed,
+    extraState: {
+      extData: {
+        "zen-tab-archive-kept-at": String(now),
+        "other-ext": "keep",
+      },
+    },
+  });
+  hRestart.tabs.push(tExt);
+  const archived = await hRestart.engine.archiveTabs([tExt], {
+    reason: "manual",
+    showToast: false,
+  });
+  assert.equal(archived.length, 1);
+  assert.equal(archived[0].state.extData["zen-tab-archive-kept-at"], undefined);
+  assert.equal(archived[0].state.extData["other-ext"], "keep");
+
+  const restoredKept = await hRestart.engine.restoreEntries(
+    [
+      {
+        id: "legacy-kept-entry",
+        url: "https://legacy-kept.example",
+        title: "Legacy Kept",
+        workspaceId: "ws-a",
+        state: {
+          entries: [{ url: "https://legacy-kept.example", title: "Legacy Kept" }],
+          index: 1,
+          extData: { "zen-tab-archive-kept-at": String(now) },
+        },
+      },
+    ],
+    { select: false }
+  );
+  assert.equal(restoredKept.length, 1);
+  assert.equal(hRestart.tabStates.get(hRestart.tabs.at(-1)).extData, undefined);
 });

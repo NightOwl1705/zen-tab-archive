@@ -638,6 +638,8 @@ class TabArchiveStore {
     const protectedSyncIds = new Set(extraProtectedSyncIds ?? []);
     const lastAccessedBySyncId = new Map();
     const snoozedUntilBySyncId = new Map();
+    const keptAtBySyncId = new Map();
+    const seenPendingBySyncId = new Map();
     const ownedByOtherSyncIds = new Set();
     const ownerUrlBySyncId = new Map();
     let otherSyncedCount = 0;
@@ -669,6 +671,22 @@ class TabArchiveStore {
                 const prev = snoozedUntilBySyncId.get(syncId) || 0;
                 if (ts > prev) {
                   snoozedUntilBySyncId.set(syncId, ts);
+                }
+              }
+            }
+            for (const [syncId, ts] of snap.keptAtBySyncId ?? []) {
+              if (typeof syncId === "string" && syncId && Number.isFinite(ts) && ts > 0) {
+                const prev = keptAtBySyncId.get(syncId) || 0;
+                if (ts > prev) {
+                  keptAtBySyncId.set(syncId, ts);
+                }
+              }
+            }
+            for (const [syncId, ts] of snap.seenPendingBySyncId ?? []) {
+              if (typeof syncId === "string" && syncId && Number.isFinite(ts) && ts > 0) {
+                const prev = seenPendingBySyncId.get(syncId) || 0;
+                if (ts > prev) {
+                  seenPendingBySyncId.set(syncId, ts);
                 }
               }
             }
@@ -706,6 +724,8 @@ class TabArchiveStore {
       protectedSyncIds,
       lastAccessedBySyncId,
       snoozedUntilBySyncId,
+      keptAtBySyncId,
+      seenPendingBySyncId,
       ownedByOtherSyncIds,
       ownerUrlBySyncId,
     };
