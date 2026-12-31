@@ -735,6 +735,11 @@ test("formatDurationShort, workspace policy resolution, and countdown calculatio
   assert.equal(formatDurationShort(4 * MS.h + 20 * MS.m), "4h 20m");
   assert.equal(formatDurationShort(2 * MS.d), "2d");
   assert.equal(formatDurationShort(2 * MS.d + 5 * MS.h), "2d 5h");
+  assert.equal(formatDurationShort(12 * MS.h, { locale: "en-US" }), "12h");
+  assert.equal(formatDurationShort(12 * MS.h, { locale: "en-US", unitDisplay: "long" }), "12 hours");
+  assert.equal(formatDurationShort(12 * MS.h, { locale: "id" }), "12 j");
+  assert.equal(formatDurationShort(3 * MS.d, { locale: "id", unitDisplay: "long" }), "3 hari");
+  assert.equal(formatDurationShort(30 * MS.m, { locale: "id" }), "30 mnt");
 
   assert.equal(validWorkspaceSetting({ mode: "default" }), true);
   assert.equal(validWorkspaceSetting({ mode: "disabled" }), true);

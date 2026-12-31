@@ -200,32 +200,61 @@ export function resolveDurationMs(
   return Math.max(minMs, parsed);
 }
 
+const DURATION_UNIT_FMT_CACHE = new Map();
+
+function formatDurationUnit(value, unit, locale, unitDisplay) {
+  if (!locale || typeof Intl?.NumberFormat !== "function") {
+    const suffix = unit === "minute" ? "m" : unit === "hour" ? "h" : "d";
+    return `${value}${suffix}`;
+  }
+  const key = `${locale}|${unitDisplay}|${unit}`;
+  let formatter = DURATION_UNIT_FMT_CACHE.get(key);
+  if (!formatter) {
+    try {
+      formatter = new Intl.NumberFormat(locale, {
+        style: "unit",
+        unit,
+        unitDisplay,
+      });
+      DURATION_UNIT_FMT_CACHE.set(key, formatter);
+    } catch {
+      const suffix = unit === "minute" ? "m" : unit === "hour" ? "h" : "d";
+      return `${value}${suffix}`;
+    }
+  }
+  return formatter.format(value);
+}
+
 /**
  * Formats a positive millisecond duration compactly for UI labels (e.g. "4h 20m", "2d 3h", "< 1m").
+ * When `locale` is provided, uses `Intl.NumberFormat` unit formatting (`unitDisplay: "narrow"` by
+ * default, or `"long"` for menu preset labels like "1 jam" / "3 days").
  * Returns null if ms <= 0 or non-finite.
  *
  * @param {number} ms
+ * @param {{ locale?: string|null, unitDisplay?: "narrow"|"short"|"long" }} [options]
  * @returns {string|null}
  */
-export function formatDurationShort(ms) {
+export function formatDurationShort(ms, { locale = null, unitDisplay = "narrow" } = {}) {
   if (!Number.isFinite(ms) || ms <= 0) {
     return null;
   }
+  const fmt = (value, unit) => formatDurationUnit(value, unit, locale, unitDisplay);
   if (ms < MS.m) {
-    return "< 1m";
+    return `< ${fmt(1, "minute")}`;
   }
   const totalMins = Math.ceil(ms / MS.m);
   if (totalMins < 60) {
-    return `${totalMins}m`;
+    return fmt(totalMins, "minute");
   }
   const totalHours = Math.floor(totalMins / 60);
   const remMins = totalMins % 60;
   if (totalHours < 24) {
-    return remMins ? `${totalHours}h ${remMins}m` : `${totalHours}h`;
+    return remMins ? `${fmt(totalHours, "hour")} ${fmt(remMins, "minute")}` : fmt(totalHours, "hour");
   }
   const days = Math.floor(totalHours / 24);
   const remHours = totalHours % 24;
-  return remHours ? `${days}d ${remHours}h` : `${days}d`;
+  return remHours ? `${fmt(days, "day")} ${fmt(remHours, "hour")}` : fmt(days, "day");
 }
 
 /**

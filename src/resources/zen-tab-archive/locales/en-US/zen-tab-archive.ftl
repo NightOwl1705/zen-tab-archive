@@ -2,7 +2,7 @@
 
 zen-tab-archive-library-title = Archived Tabs
 zen-tab-archive-library-search =
-    .placeholder = Search archive
+    .placeholder = Search Archive…
 zen-tab-archive-library-filter-title = Filter
 zen-tab-archive-library-filter-space = Space
 zen-tab-archive-library-filter-when = When was it archived?

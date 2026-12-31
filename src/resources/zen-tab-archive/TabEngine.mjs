@@ -218,6 +218,11 @@ export function createTabEngine(deps) {
     return fmt.relShort.format(-Math.floor(diffDay / 30), "month");
   }
 
+  function formatDuration(ms, opts = {}) {
+    const locale = Services?.locale?.appLocaleAsBCP47 || undefined;
+    return formatDurationShort(ms, { locale, ...opts });
+  }
+
   function hostOf(url) {
     try {
       if (Services?.io?.newURI) {
@@ -793,7 +798,7 @@ export function createTabEngine(deps) {
     refreshPendingBucket({ notifyNew: false });
     if (showFeedback) {
       toast("zen-tab-archive-toast-delayed", {
-        l10nArgs: { tabCount: targets.length, duration: formatDurationShort(durationMs) || "1h" },
+        l10nArgs: { tabCount: targets.length, duration: formatDuration(durationMs) || "1h" },
         timeout: 3000,
       });
     }
@@ -2652,6 +2657,7 @@ export function createTabEngine(deps) {
     startOfDay,
     archivedDayTitle,
     relativeAgeText,
+    formatDuration,
     hostOf,
     spaces,
     spaceById,

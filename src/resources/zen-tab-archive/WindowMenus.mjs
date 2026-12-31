@@ -360,7 +360,7 @@ export function createWindowMenus(deps) {
       const isPendingConfirmation = remaining === 0 && store.shouldAskBeforeArchive();
       const badgeValue =
         remaining !== null
-          ? formatDurationShort(remaining) ||
+          ? (engine.formatDuration?.(remaining) ?? formatDurationShort(remaining)) ||
             (isPendingConfirmation ? pendingBadgeLabel : soonBadgeLabel)
           : null;
 
@@ -549,7 +549,10 @@ export function createWindowMenus(deps) {
       }
       const setting = store.getWorkspaceSetting(wsId);
       const globalEnabled = store.isAutoArchiveEnabled();
-      const globalDuration = formatDurationShort(store.getThresholdMs()) || "12h";
+      const globalDuration =
+        (engine.formatDuration?.(store.getThresholdMs()) ??
+          formatDurationShort(store.getThresholdMs())) ||
+        "12h";
       const activeCustom =
         setting.mode === "custom" ? (setting.archiveAfter || "").trim().toLowerCase() : "";
       const isCustomNonPreset =
@@ -583,13 +586,19 @@ export function createWindowMenus(deps) {
       );
 
       for (const preset of WORKSPACE_DURATION_PRESETS) {
+        const presetMs = parseDuration(preset);
+        const presetLabel =
+          (presetMs
+            ? engine.formatDuration?.(presetMs, { unitDisplay: "long" }) ??
+              formatDurationShort(presetMs)
+            : null) || preset;
         nodes.push(
           el("menuitem", {
             type: "radio",
             name: "zen-tab-archive-ws-policy",
             checked: setting.mode === "custom" && activeCustom === preset,
             disabled: !globalEnabled,
-            label: preset,
+            label: presetLabel,
             oncommand: () =>
               store
                 .setWorkspaceSetting(wsId, { mode: "custom", archiveAfter: preset })
@@ -598,6 +607,12 @@ export function createWindowMenus(deps) {
         );
       }
 
+      const customDurationLabel = isCustomNonPreset
+        ? (parseDuration(setting.archiveAfter)
+            ? engine.formatDuration?.(parseDuration(setting.archiveAfter)) ??
+              formatDurationShort(parseDuration(setting.archiveAfter))
+            : null) || setting.archiveAfter
+        : undefined;
       nodes.push(
         el("menuitem", {
           type: "radio",
@@ -608,7 +623,7 @@ export function createWindowMenus(deps) {
             ? "zen-tab-archive-workspace-custom-active"
             : "zen-tab-archive-workspace-custom",
           "data-l10n-args": isCustomNonPreset
-            ? JSON.stringify({ duration: setting.archiveAfter })
+            ? JSON.stringify({ duration: customDurationLabel })
             : undefined,
           oncommand: () => promptCustomDuration(wsId),
         }),

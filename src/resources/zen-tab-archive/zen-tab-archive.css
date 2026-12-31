@@ -6,6 +6,12 @@
   background-image: url("chrome://browser/skin/zen-icons/library/library-history-sprite.svg");
 }
 
+.zen-library-tab[data-section="archived"] label {
+  max-width: calc(var(--zen-library-side-min-width, 96px) - var(--zen-space-24, 24px));
+  line-height: 1.2;
+  text-wrap: balance;
+}
+
 .zen-tab-archive-row-icon {
   position: relative;
   display: flex;

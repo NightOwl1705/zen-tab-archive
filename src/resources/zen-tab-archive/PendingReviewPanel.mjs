@@ -251,12 +251,17 @@ export function createPendingReviewPanel({ document, window, store, engine }) {
   );
 
   const buildDelayMenuItems = () => [
-    ...SNOOZE_DURATION_PRESETS.map(preset =>
-      el("menuitem", {
-        label: formatDurationShort(parseDuration(preset)) || preset,
+    ...SNOOZE_DURATION_PRESETS.map(preset => {
+      const ms = parseDuration(preset);
+      const label =
+        (ms
+          ? engine.formatDuration?.(ms, { unitDisplay: "long" }) ?? formatDurationShort(ms)
+          : null) || preset;
+      return el("menuitem", {
+        label,
         "data-delay-preset": preset,
-      })
-    ),
+      });
+    }),
     el("menuseparator"),
     el("menuitem", {
       "data-delay-custom": "true",

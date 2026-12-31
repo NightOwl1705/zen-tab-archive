@@ -314,7 +314,10 @@ export function registerUrlbarArchive(store, { getTopWindow = () => null } = {})
             ? entry.icon
             : UrlbarShared.getIconForUrl?.(entry.url) ||
               "chrome://global/skin/icons/defaultFavicon.svg";
-          const badgeAge = formatDurationShort(Math.max(0, now - entry.archivedAt)) || "";
+          const badgeAge =
+            formatDurationShort(Math.max(0, now - entry.archivedAt), {
+              locale: globalThis.Services?.locale?.appLocaleAsBCP47 || null,
+            }) || "";
 
           const titleHighlights = highlightTokens.length
             ? UrlbarShared.getTokenMatches?.(
