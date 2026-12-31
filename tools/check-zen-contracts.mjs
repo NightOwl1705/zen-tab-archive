@@ -6,14 +6,32 @@
  *
  *   node tools/check-zen-contracts.mjs [path-to-zen-install-dir]
  *
- * Defaults to $ZEN_APP_DIR or /home/neikami/.local/bin/zen-twilight.
+ * Defaults to $ZEN_APP_DIR or auto-detects common local Zen install paths.
  */
 
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
-const zenDir = process.argv[2] || process.env.ZEN_APP_DIR || "/home/neikami/.local/bin/zen-twilight";
+function detectZenDir() {
+  const home = os.homedir();
+  const candidates = [
+    path.join(home, ".local", "bin", "zen-twilight"),
+    path.join(home, ".local", "bin", "zen"),
+    "/opt/zen-twilight-bin",
+    "/opt/zen-browser-bin",
+    "/usr/lib/zen-browser",
+    "/Applications/Zen Twilight.app/Contents/Resources",
+    "/Applications/Zen Browser.app/Contents/Resources",
+    "/Applications/Zen.app/Contents/Resources",
+    "C:\\Program Files\\Zen Twilight",
+    "C:\\Program Files\\Zen Browser",
+  ];
+  return candidates.find(dir => fs.existsSync(path.join(dir, "omni.ja"))) || "";
+}
+
+const zenDir = process.argv[2] || process.env.ZEN_APP_DIR || detectZenDir();
 
 const CONTRACTS = [
   {
@@ -86,9 +104,13 @@ function readFromOmniJa(archivePath, entryPath) {
   return res.stdout || "";
 }
 
-if (!fs.existsSync(path.join(zenDir, "omni.ja"))) {
-  console.error(`Error: omni.ja not found in ${zenDir}`);
-  console.error("Usage: node tools/check-zen-contracts.mjs <zen-install-dir>");
+if (!zenDir || !fs.existsSync(path.join(zenDir, "omni.ja"))) {
+  console.error(
+    zenDir
+      ? `Error: omni.ja not found in ${zenDir}`
+      : "Error: could not locate a Zen installation containing omni.ja."
+  );
+  console.error("Usage: node tools/check-zen-contracts.mjs <zen-install-dir> (or set $ZEN_APP_DIR)");
   process.exit(2);
 }
 
