@@ -52,7 +52,7 @@ zen-tab-archive-context-exclude =
     .label = Исключить из автоархивации
 zen-tab-archive-exclude-tab =
     .label = { $tabCount ->
-        [one] Эту вкладку
+        [1] Эту вкладку
        *[other] Эти вкладки ({ $tabCount })
     }
 zen-tab-archive-exclude-url =
