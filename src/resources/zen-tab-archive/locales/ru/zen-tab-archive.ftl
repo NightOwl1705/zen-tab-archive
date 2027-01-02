@@ -178,7 +178,7 @@ zen-tab-archive-toast-tab-excluded = { $tabCount ->
    *[other] Исключено вкладок из автоархивации: { $tabCount }
 }
 zen-tab-archive-toast-tab-unexcluded = { $tabCount ->
-    [one] Автоархивация снова включена для вкладки
+    [1] Автоархивация снова включена для вкладки
    *[other] Автоархивация включена для вкладок: { $tabCount }
 }
 zen-tab-archive-toast-url-excluded = URL исключён из автоархивации
