@@ -43,7 +43,7 @@ zen-tab-archive-library-group-confirm = Подтвердить ({ $tabCount })
 
 zen-tab-archive-context-menu =
     .label = { $tabCount ->
-        [one] Архивировать вкладку
+        [1] Архивировать вкладку
        *[other] Архивировать вкладки ({ $tabCount })
     }
 zen-tab-archive-context-split =
