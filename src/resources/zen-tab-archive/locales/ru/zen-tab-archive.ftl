@@ -246,7 +246,7 @@ zen-tab-archive-pending-delay-all =
     .title = Отложить автоархивацию на выбранное время
 zen-tab-archive-pending-delay-all-label = Отложить
 zen-tab-archive-pending-archive-all = { $tabCount ->
-    [one] Архивировать (1)
+    [1] Архивировать (1)
    *[other] Архивировать все ({ $tabCount })
 }
     .title = Переместить указанные вкладки в архив (можно отменить)
