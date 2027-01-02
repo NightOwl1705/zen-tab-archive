@@ -156,7 +156,7 @@ zen-tab-archive-toast-cleared = { $tabCount ->
 }
 zen-tab-archive-toast-none-inactive = Aucun onglet inactif à archiver
 zen-tab-archive-toast-none-unpinned = Aucun onglet non épinglé à archiver dans cet espace
-zen-tab-archive-toast-invalid-duration = Durée invalide (ex. : 30m, 12h, 2j)
+zen-tab-archive-toast-invalid-duration = Durée invalide (ex. : 30m, 12h, 2d)
 zen-tab-archive-toast-failed = Impossible d’enregistrer les onglets archivés
 zen-tab-archive-toast-restore-failed = Impossible de restaurer l’onglet archivé
 zen-tab-archive-toast-save-failed = Impossible d’enregistrer les modifications des archives
