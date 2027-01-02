@@ -256,7 +256,7 @@ zen-tab-archive-pending-row-archive-now =
     .label = Архивировать сейчас
 zen-tab-archive-pending-row-keep =
     .label = { $tabCount ->
-        [one] Оставить вкладку открытой
+        [1] Оставить вкладку открытой
        *[other] Оставить разделённый вид открытым
     }
 zen-tab-archive-pending-row-delay =
