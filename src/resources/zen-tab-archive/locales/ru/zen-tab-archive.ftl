@@ -174,7 +174,7 @@ zen-tab-archive-toast-restore-failed = Не удалось восстанови�
 zen-tab-archive-toast-save-failed = Не удалось сохранить изменения в архиве
 zen-tab-archive-toast-load-failed = Не удалось загрузить архив вкладок
 zen-tab-archive-toast-tab-excluded = { $tabCount ->
-    [one] Вкладка исключена из автоархивации
+    [1] Вкладка исключена из автоархивации
    *[other] Исключено вкладок из автоархивации: { $tabCount }
 }
 zen-tab-archive-toast-tab-unexcluded = { $tabCount ->
