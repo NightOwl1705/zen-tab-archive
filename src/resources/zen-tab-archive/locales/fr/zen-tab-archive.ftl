@@ -263,4 +263,4 @@ zen-tab-archive-pending-row-pin-tooltip =
 zen-tab-archive-pending-row-more-tooltip =
     .title = Plus d’actions
 zen-tab-archive-delay-custom-title = Reporter l’archivage auto
-zen-tab-archive-delay-custom-prompt = Reporter l’archivage auto de (ex. : 30m, 2h, 1j) :
+zen-tab-archive-delay-custom-prompt = Reporter l’archivage auto de (ex. : 30m, 2h, 1d) :
