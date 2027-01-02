@@ -265,7 +265,7 @@ zen-tab-archive-pending-row-pin =
     .label = Закрепить вкладку
 zen-tab-archive-pending-row-exclude-tab =
     .label = { $tabCount ->
-        [one] Никогда не архивировать эту вкладку
+        [1] Никогда не архивировать эту вкладку
        *[other] Никогда не архивировать разделённый вид
     }
 zen-tab-archive-pending-row-exclude-url =
